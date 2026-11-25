@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+cache/
+
+# Local datasets and generated results; never committed.
+data/*
+!data/chicago-traffic-segments.json
+outputs/
+
+# Credentials (the Socrata app token)
+.env
+.env.*
+
+*.pt
+*.ckpt
+
+paper/**/*.aux
+paper/**/*.bbl
+paper/**/*.blg
+paper/**/*.log
+paper/**/*.out
+paper/**/*.pdf
+paper/**/*.synctex.gz
