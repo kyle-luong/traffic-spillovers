@@ -1,44 +1,24 @@
 #!/bin/bash
-# Run one stage, record what it ran, and mark it done. Submitted by hpc/submit.sh.
+# Run one arm from the submitted source snapshot and mark it done or failed.
 set -euo pipefail
-: "${SLURM_JOB_ID:?Submit this with sbatch, through hpc/submit.sh}"
-cd "${SLURM_SUBMIT_DIR:?}"
-stage=$1
-root=$2
-meta_root=$3
-device=$4
-data_dir=$5
+: "${SLURM_JOB_ID:?submit through hpc/submit.sh}"
+stage=$1 root=$2 device=$3 data_dir=$4
 task=${SLURM_ARRAY_TASK_ID:-0}
-
-marker="$root/run/.done/$stage-$task"
-# `report` re-reads every other stage, so it must never be skipped or marked.
-if [[ "$stage" != report && -f "$marker" ]]; then
-    echo "skip $stage task $task: $marker exists"
-    exit 0
-fi
-
-meta="$meta_root/$SLURM_JOB_ID-$task"
-mkdir -p "$meta" "$root/run/.done"
-meta=$(realpath "$meta")
-trap 'printf "%s\n" "$?" > "$meta/exit-code.txt"' EXIT
+meta=$root/logs/meta/$SLURM_JOB_ID-$task
+mkdir -p "$meta"
+trap 'code=$?; echo $code > "$meta/exit-code.txt"
+      if (( code == 0 )); then touch "$root/run/.done/$stage-$task"; rm -f "$root/run/.failed/$stage-$task"
+      else touch "$root/run/.failed/$stage-$task"; fi' EXIT
 
 module load uv/0.13.5
-export UV_CACHE_DIR="$PWD/cache/uv" UV_NO_SYNC=1
-export MPLBACKEND=Agg MPLCONFIGDIR="$meta/matplotlib" PYTHONUNBUFFERED=1
-export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
-export MKL_NUM_THREADS="$OMP_NUM_THREADS" OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
-
+export UV_CACHE_DIR="$SLURM_SUBMIT_DIR/cache/uv" MPLBACKEND=Agg PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}" MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 date -u +%FT%TZ > "$meta/started-utc.txt"
 hostname > "$meta/hostname.txt"
-git rev-parse HEAD > "$meta/commit.txt"
-git status --short > "$meta/git-status.txt"
-git diff HEAD > "$meta/changes.patch"
-sha256sum uv.lock > "$meta/lock.sha256"
-tar -czf "$meta/source.tar.gz" ./*.py hpc pyproject.toml uv.lock README.md
-uv pip freeze > "$meta/packages.txt"
 scontrol show job "$SLURM_JOB_ID" > "$meta/slurm.txt"
-[[ -z "${SLURM_JOB_GPUS:-}" ]] || nvidia-smi > "$meta/nvidia-smi.txt"
+[[ -z ${SLURM_JOB_GPUS:-} ]] || nvidia-smi > "$meta/nvidia-smi.txt"
 
-srun uv run --no-sync python run.py "$stage" \
+# The snapshot's code, the submit directory's locked environment.
+cd "$root/src"
+srun uv run --no-sync --project "$SLURM_SUBMIT_DIR" python run.py "$stage" \
     --task "$task" --out "$root" --data-dir "$data_dir" --device "$device"
-touch "$marker"

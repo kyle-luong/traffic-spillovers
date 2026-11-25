@@ -24,3 +24,6 @@ paper/**/*.log
 paper/**/*.out
 paper/**/*.pdf
 paper/**/*.synctex.gz
+
+# The review archive of this tree
+*.zip
