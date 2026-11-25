@@ -192,7 +192,9 @@ def segment_graph(roads):
 
 def segment_tables(graph):
     """The `segments` and `edges` contract tables. Edges are emitted in both
-    directions: message passing follows `edge_index` as given."""
+    directions: message passing follows `edge_index` as given. Weighted
+    betweenness depends on exact weight ties, so it moves at the 1e-2 level
+    between builds that sum segment lengths in a different order."""
     nx.set_node_attributes(graph, dict(graph.degree()), "degree")
     betweenness = nx.betweenness_centrality(graph, weight="weight", normalized=True)
     nx.set_node_attributes(graph, betweenness, "betweenness")
