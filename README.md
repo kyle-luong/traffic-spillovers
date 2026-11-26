@@ -22,16 +22,20 @@ Python 3.11 or 3.12 and [uv](https://docs.astral.sh/uv/), then `uv sync --locked
 The street network is never rebuilt because a fresh download renumbers its
 nodes. The portal archives are live, so a rerun fetches whatever the city serves
 that day. The code and settings are fixed, and `provenance.json` records the row
-counts and checksums of every fetched file, so two runs can be told apart. Set
-`CHICAGO_DATA_APP_TOKEN` to use a portal token.
+counts and checksums of every fetched file, so two runs can be told apart.
 
 ## Reproduce
+
+The portal throttles anonymous downloads. A free app token from your
+[data.cityofchicago.org](https://data.cityofchicago.org/profile/edit/developer_settings)
+profile avoids that. Export it before submitting and the jobs inherit it.
 
 On Rivanna, from a clean commit:
 
 ```bash
-bash hpc/submit.sh             # the whole matrix
-bash hpc/submit.sh --resume    # requeue the arms without a .done marker
+export CHICAGO_DATA_APP_TOKEN=...   # optional but recommended
+bash hpc/submit.sh                  # the whole matrix
+bash hpc/submit.sh --resume         # requeue the arms without a .done marker
 ```
 
 Fetched data goes to `DATA_DIR` and results to `OUT_DIR`. Both default to
