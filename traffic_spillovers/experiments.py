@@ -12,6 +12,7 @@ import torch
 
 from traffic_spillovers import causal, results
 from traffic_spillovers.data import (
+    TABLES,
     ensure_datasets,
     load_crash_dataset,
     load_speed_dataset,
@@ -200,6 +201,8 @@ def existing_tables(root, window):
     provenance = json.loads(record.read_text())
     if provenance["window"] != window:
         raise ValueError(f"{root} holds tables for {provenance['window']}, not {window}")
+    if set(provenance["rows"]) != {*TABLES, "crash_audit"}:
+        raise ValueError(f"{root} lists {sorted(provenance['rows'])}, not the five tables")
     for name, rows in provenance["rows"].items():
         found = pq.read_metadata(root / "processed" / f"{name}.parquet").num_rows
         if found != rows:
@@ -391,6 +394,8 @@ def run(stage, task, root, data_dir, device, **override):
     set_seed(cfg["seed"])
     out = root / cfg["name"]
     out.mkdir(parents=True, exist_ok=True)
+    marker = root / ".done" / f"{stage}-{task}"
+    marker.unlink(missing_ok=True)  # a rerun that fails must not keep the old success
     if action == "prepare":
         prepare(cfg, root, out, data_dir)
     elif action == "forecast":
@@ -399,8 +404,8 @@ def run(stage, task, root, data_dir, device, **override):
         event(cfg, root, out)
     else:
         print(results.collect(root, out, STAGES).to_string(index=False))
-    (root / ".done").mkdir(exist_ok=True)
-    (root / ".done" / f"{stage}-{task}").touch()  # last, so a failed arm leaves no marker
+    marker.parent.mkdir(exist_ok=True)
+    marker.touch()  # last, so a failed arm leaves no marker
     print(f"wrote {out}")
 
 

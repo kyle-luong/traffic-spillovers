@@ -354,24 +354,30 @@ def test_the_frozen_settings_and_matrix_are_the_paper_settings(monkeypatch):
         experiments.settings("graph-ablation", 1)
 
 
-def test_an_earlier_preparation_is_reused_only_when_intact_and_for_the_same_window(tmp_path):
+def test_an_earlier_preparation_is_reused_only_when_whole_and_for_the_same_window(tmp_path):
     processed = tmp_path / "processed"
     processed.mkdir()
     frame = pd.DataFrame({"segment_id": [1, 2, 3]})
-    frame.to_parquet(processed / "segments.parquet", index=False)
+    names = ["speeds", "crashes", "segments", "edges", "crash_audit"]
+    for name in names:
+        frame.to_parquet(processed / f"{name}.parquet", index=False)
+    rows = dict.fromkeys(names, 3)
     window = [["2024-07-01", "2026-04-01"], ["2024-06-30", "2026-04-01"]]
     record = tmp_path / "provenance.json"
     assert experiments.existing_tables(tmp_path, window) is None
-    record.write_text(json.dumps({"window": window, "rows": {"segments": 3}}))
-    assert experiments.existing_tables(tmp_path, window)["segments"].equals(frame)
-    record.write_text(json.dumps({"window": window, "rows": {"segments": 4}}))  # rows went missing
-    with pytest.raises(ValueError, match="3 rows"):
+    record.write_text(json.dumps({"window": window, "rows": rows}))
+    assert experiments.existing_tables(tmp_path, window)["crash_audit"].equals(frame)
+    record.write_text(json.dumps({"window": window, "rows": {**rows, "segments": 4}}))
+    with pytest.raises(ValueError, match="3 rows"):  # rows went missing
+        experiments.existing_tables(tmp_path, window)
+    record.write_text(json.dumps({"window": window, "rows": {n: 3 for n in names[:4]}}))
+    with pytest.raises(ValueError, match="five tables"):  # the audit table is not listed
         experiments.existing_tables(tmp_path, window)
     other = [["2025-03-01", "2025-05-01"], window[1]]
-    record.write_text(json.dumps({"window": other, "rows": {"segments": 3}}))
+    record.write_text(json.dumps({"window": other, "rows": rows}))
     with pytest.raises(ValueError, match="holds tables"):
         experiments.existing_tables(tmp_path, window)
-    record.write_text(json.dumps({"window": window, "rows": {"segments": 3}}))
+    record.write_text(json.dumps({"window": window, "rows": rows}))
     blob = (processed / "segments.parquet").read_bytes()
     (processed / "segments.parquet").write_bytes(blob[: len(blob) // 2])  # truncated file
     with pytest.raises(ValueError):
@@ -450,6 +456,11 @@ def test_the_matrix_runs_end_to_end_and_the_report_tells_the_truth(tmp_path):
     with pytest.raises(json.JSONDecodeError):
         results.collect(tmp_path, paper, experiments.STAGES)
     assert sorted(p.name for p in paper.iterdir()) == before
+    # A rerun that fails leaves no marker from the earlier success.
+    shutil.rmtree(tmp_path / "processed")
+    with pytest.raises(FileNotFoundError):
+        experiments.run("event", 0, tmp_path, None, "cpu")
+    assert not (tmp_path / ".done/event-0").exists()
 
 
 def test_submission_pins_the_revision_honours_the_directories_and_resumes_selectively(tmp_path):
