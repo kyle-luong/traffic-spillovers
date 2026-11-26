@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, timedelta
@@ -32,8 +34,15 @@ def _get(url, destination):
     token = os.environ.get("CHICAGO_DATA_APP_TOKEN")
     request = urllib.request.Request(url, headers={"X-App-Token": token} if token else {})
     part = destination.with_suffix(destination.suffix + ".part")
-    with urllib.request.urlopen(request) as response, part.open("wb") as out:
-        shutil.copyfileobj(response, out)
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(request) as response, part.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            break
+        except urllib.error.URLError as error:  # the portal answers 503 when busy
+            if attempt == 4 or getattr(error, "code", 500) < 500:
+                raise
+            time.sleep(60 * (attempt + 1))
     part.replace(destination)
 
 

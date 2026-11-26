@@ -1,11 +1,15 @@
 """The guarantees the study rests on, then that the matrix runs, reports, schedules and resumes."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +18,7 @@ import pytest
 import torch
 
 from traffic_spillovers import causal, experiments, results
-from traffic_spillovers.data import FREQ, csv_to_parquet, dataset_manifest, mock_tables
+from traffic_spillovers.data import FREQ, _get, csv_to_parquet, dataset_manifest, mock_tables
 from traffic_spillovers.events import (
     EXPOSURES,
     build_windows,
@@ -384,6 +388,25 @@ def test_an_earlier_preparation_is_reused_only_when_whole_and_for_the_same_windo
         experiments.existing_tables(tmp_path, window)
     with pytest.raises(FileNotFoundError, match="provenance.json"):
         experiments.write_summary(tmp_path / "elsewhere", tmp_path, {}, {})
+
+
+def test_a_download_outlasts_portal_outages_but_not_a_bad_request(tmp_path, monkeypatch):
+    answers = [503, 503, b"time,segment_id,speed\n"]
+
+    def urlopen(request):
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(request.full_url, answer, "busy", {}, None)
+        return io.BytesIO(answer)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    _get("https://portal/x.csv", tmp_path / "x.csv")
+    assert (tmp_path / "x.csv").read_bytes() == b"time,segment_id,speed\n" and not answers
+    answers.append(404)
+    with pytest.raises(urllib.error.HTTPError):
+        _get("https://portal/y.csv", tmp_path / "y.csv")
+    assert not (tmp_path / "y.csv").exists()
 
 
 def test_a_conversion_records_each_source_checksum_and_must_cover_every_month(tmp_path):
