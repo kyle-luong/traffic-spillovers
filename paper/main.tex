@@ -9,7 +9,7 @@
 % ======================================================================
 % WORKING FINAL DRAFT / 24 NOVEMBER 2026
 % Figures and table cells marked PENDING are NOT observed results.
-% Keep the completed Run A measurements separate from later experiments.
+% Keep the completed baseline measurements separate from the 21-month experiments.
 % Search for "FINAL UPDATE" to locate every required replacement.
 % Final submission: check 8-page ACM limit, authors, references, and figures.
 % ======================================================================
@@ -27,7 +27,7 @@
   \textcolor{pendinggray}{#2}
   \end{minipage}}}
 
-\title[Counterfactual Traffic Accident Spillovers]{Causal Graph Learning for Counterfactual Estimation of Traffic Accident Spillovers}
+\title[Counterfactual Traffic Accident Spillovers]{Graph Learning for Counterfactual Estimation of Traffic Accident Spillovers}
 % Author block preserved from the original proposal. Confirm authorship
 % and contribution language before final submission.
 \author{Kyle Luong}
@@ -402,8 +402,8 @@ Panel B: fixed-cohort estimates, pre-event placebo and neighbor-specific control
 \Description{Placeholder for two panels of observed crash and neighboring-road contrasts across the first hour, including confidence intervals and placebo comparisons.}
 \caption{\textbf{Final observational effect plot (pending).} Show 10--60-minute
 trajectories, available and fixed cohorts, signed placebo comparisons,
-matching version, and event counts. Source: validated
-\texttt{outputs/identification-runA/}.}
+matching version, and event counts. Source: the \texttt{event} arm of
+the 21-month run.}
 \label{fig:eventcurves}
 \end{figure*}
 
@@ -435,7 +435,7 @@ using the finalized exposure rule and matched event counts.}
 \subsection{Graph Topology and Treatment-Aware Models}
 The decisive model comparisons hold target data fixed while changing
 topology or treatment awareness. Table~\ref{tab:causalmodels} and
-Figure~\ref{fig:ablation} are reserved for the final verified
+Figure~\ref{fig:ablation} are reserved for the 21-month
 results. Only synthetic experiments with known ground truth permit
 direct effect-error comparisons.
 
@@ -470,7 +470,7 @@ with training-seed spread where available.}
 \label{fig:ablation}
 \end{figure}
 
-% FINAL UPDATE: Insert verified model comparison and explain, regardless
+% FINAL UPDATE: Insert the 21-month model comparison and explain, regardless
 % of which model has the lowest effect MAE.
 \pending{Report paired differences and uncertainty for graph and
 non-graph counterfactual models, separately from speed forecasting.}

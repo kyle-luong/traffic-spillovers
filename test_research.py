@@ -1,5 +1,6 @@
 """The guarantees the study rests on, then that the matrix runs, reports, schedules and resumes."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ import pytest
 import torch
 
 from traffic_spillovers import causal, experiments, results
-from traffic_spillovers.data import FREQ, dataset_manifest, mock_tables
+from traffic_spillovers.data import FREQ, csv_to_parquet, dataset_manifest, mock_tables
 from traffic_spillovers.events import (
     EXPOSURES,
     build_windows,
@@ -379,8 +380,24 @@ def test_an_earlier_preparation_is_reused_only_when_intact_and_for_the_same_wind
         experiments.write_summary(tmp_path / "elsewhere", tmp_path, {}, {})
 
 
-def test_a_conversion_must_cover_every_month_of_the_window(tmp_path):
+def test_a_conversion_records_each_source_checksum_and_must_cover_every_month(tmp_path):
+    source = tmp_path / "chicago-crashes_x.csv"
+    source.write_text(
+        "CRASH_RECORD_ID,CRASH_DATE,LATITUDE,LONGITUDE\nA,07/02/2024 08:15:00 AM,41.9,-87.6\n"
+    )
+    manifest = csv_to_parquet(
+        [source], tmp_path / "crashes", "crashes", ("2024-07-01", "2024-08-01")
+    )
+    assert manifest["sha256_by_source"] == {
+        source.name: hashlib.sha256(source.read_bytes()).hexdigest()
+    }
+    assert manifest["rows_by_source"] == {source.name: 1}
+    assert (
+        dataset_manifest(tmp_path / "crashes", "crashes", ("2024-07-01", "2024-08-01")) == manifest
+    )
     window = ("2024-07-01", "2024-10-01")
+    tmp_path = tmp_path / "speeds"
+    tmp_path.mkdir()
     (tmp_path / "x.parquet").touch()
     rows = {"speeds_2024-07-01.csv": 5, "speeds_2024-08-01.csv": 5, "speeds_2024-09-01.csv": 5}
     manifest = {
@@ -455,17 +472,22 @@ def test_submission_pins_the_revision_honours_the_directories_and_resumes_select
         f"echo $n > {tmp_path}/n\nprintf '%s\\t%s\\n' $n \"$*\" >> {calls}\necho $n\n"
     )
     (stubs / "squeue").write_text(f"#!/bin/bash\ncat {active}\n")
-    (stubs / "uv").write_text(
-        f'#!/bin/bash\n[[ $1 == sync ]] && exit 0\nshift 3\nexec {sys.executable} "$@"\n'
+    (stubs / "uv").write_text(  # uv sync --locked --project DIR
+        f'#!/bin/bash\necho "$*" >> {tmp_path}/uv.log\nmkdir -p "$4/.venv/bin"\n'
+        f'printf \'#!/bin/bash\\nexec {sys.executable} "$@"\\n\' > "$4/.venv/bin/python"\n'
+        'chmod +x "$4/.venv/bin/python"\n'
     )
     for stub in stubs.iterdir():
         stub.chmod(0o755)
-    out, data = tmp_path / "results", tmp_path / "archives"
+    out, data = (
+        tmp_path / "results",
+        project / "archives",
+    )  # DATA_DIR given relative to the checkout
     env = {
         **os.environ,
         "PATH": f"{stubs}:{os.environ['PATH']}",
         "OUT_DIR": str(out),
-        "DATA_DIR": str(data),
+        "DATA_DIR": "archives",
     }
 
     def submit(*flags):
@@ -487,6 +509,9 @@ def test_submission_pins_the_revision_honours_the_directories_and_resumes_select
     assert (out / "src/REVISION").read_text().strip() == revision
     assert (out / "src/data/chicago_road_network.graphml.gz").is_file()
     assert (out / "src/uv.lock").is_file() and data.is_dir() and not (project / "outputs").exists()
+    assert (out / "src/.venv/bin/python").exists()  # the snapshot's own environment
+    assert "uv" not in (project / "hpc/job.sh").read_text()  # jobs never sync anything
+    assert (tmp_path / "uv.log").read_text() == f"sync --locked --project {out}/src\n"
     assert set(queued) == set(experiments.STAGES)
     for stage, (_, call) in queued.items():
         assert "--account=ml_at_uva" in call and f"hpc/job.sh {stage} {out} {data}" in call, stage
@@ -514,6 +539,7 @@ def test_submission_pins_the_revision_honours_the_directories_and_resumes_select
         "--array=1,2%2" in queued["forecast"][1] and "--array=11%2" in queued["graph-ablation"][1]
     )
     assert "--dependency" not in queued["event"][1]
+    assert (tmp_path / "uv.log").read_text().count("\n") == 1  # resume reuses the environment
     (project / "README.md").write_text("changed\n")
     subprocess.run([*git, "commit", "-qam", "change"], cwd=project, check=True)
     done, _ = submit("--resume")

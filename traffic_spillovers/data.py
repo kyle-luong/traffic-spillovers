@@ -1,5 +1,6 @@
 """Chicago speeds and crashes: acquisition, Parquet conversion, loading, the grid."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -88,7 +89,7 @@ def _timestamps(values):
 def csv_to_parquet(sources, destination, kind, window):
     """Stream CSVs into `date=` partitions, staged so a failure leaves an existing set intact."""
     time_column = "time" if kind == "speeds" else "crash_date"
-    rows = dict.fromkeys((s.name for s in sources), 0)
+    rows, digests = dict.fromkeys((s.name for s in sources), 0), {}
     options = ds.ParquetFileFormat().make_write_options(compression="zstd")
     partitioning = ds.partitioning(pa.schema([("date", pa.date32())]), flavor="hive")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -134,10 +135,13 @@ def csv_to_parquet(sources, destination, kind, window):
                         max_rows_per_group=64_000,
                     )
                     rows[source.name] += len(frame)
+            with source.open("rb") as handle:  # so a later fetch shows whether the portal changed
+                digests[source.name] = hashlib.file_digest(handle, "sha256").hexdigest()
         manifest = {
             "kind": kind,
             "window": list(window),
             "rows_by_source": rows,
+            "sha256_by_source": digests,
             "parquet_files": len(list(staged.rglob("*.parquet"))),
         }
         (staged / "_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
