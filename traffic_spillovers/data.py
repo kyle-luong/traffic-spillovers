@@ -1,12 +1,12 @@
 """Chicago speeds and crashes: acquisition, Parquet conversion, loading, the grid."""
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, timedelta
@@ -36,11 +36,12 @@ def _get(url, destination):
     part = destination.with_suffix(destination.suffix + ".part")
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(request) as response, part.open("wb") as out:
+            with urllib.request.urlopen(request, timeout=300) as response, part.open("wb") as out:
                 shutil.copyfileobj(response, out)
             break
-        except urllib.error.URLError as error:  # the portal answers 503 when busy
-            if attempt == 4 or getattr(error, "code", 500) < 500:
+        except (OSError, http.client.HTTPException) as error:  # 5xx, 429, dropped connections
+            code = getattr(error, "code", 500)
+            if attempt == 4 or (code < 500 and code != 429):
                 raise
             time.sleep(60 * (attempt + 1))
     part.replace(destination)

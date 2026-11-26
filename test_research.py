@@ -1,6 +1,7 @@
 """The guarantees the study rests on, then that the matrix runs, reports, schedules and resumes."""
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -391,12 +392,14 @@ def test_an_earlier_preparation_is_reused_only_when_whole_and_for_the_same_windo
 
 
 def test_a_download_outlasts_portal_outages_but_not_a_bad_request(tmp_path, monkeypatch):
-    answers = [503, 503, b"time,segment_id,speed\n"]
+    answers = [503, 429, http.client.IncompleteRead(b""), b"time,segment_id,speed\n"]
 
-    def urlopen(request):
+    def urlopen(request, timeout):
         answer = answers.pop(0)
         if isinstance(answer, int):
             raise urllib.error.HTTPError(request.full_url, answer, "busy", {}, None)
+        if isinstance(answer, Exception):
+            raise answer
         return io.BytesIO(answer)
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
