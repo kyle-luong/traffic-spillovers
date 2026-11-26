@@ -1,18 +1,7 @@
-"""Known disruptions injected into real held-out crash-free windows.
-
-Recovering a known effect is the evidence an estimator works; forecast accuracy
-is not. Injection starts at `origin + 1`, so the inputs are exactly what the
-forecaster would have seen untreated and the injected effect is never an input.
-`truth` records the effect realised after the floor at 0 mph, not the one
-requested. Events are separated by their whole lag-and-horizon span across every
-road, because `x` carries the full `[history, roads]` grid.
-
-Because `x` is identical in both arms, differencing treated and untreated
-residuals cancels the prediction and returns the truth itself: an effect MAE of
-exactly 0.000 for any model, including an untrained one. What is scored is the
-estimator the study has for a real crash -- the residual against the
-no-disruption forecast, corrected by matched untreated controls.
-"""
+"""Known disruptions injected into real held-out crash-free windows from `origin + 1`,
+so the inputs stay untreated; `truth` is the effect realised after the 0 mph floor.
+Differencing treated and untreated residuals returns the truth identically, so what
+is scored is the real-crash estimator: residual minus matched untreated controls."""
 
 import numpy as np
 import pandas as pd
@@ -26,43 +15,28 @@ FLOOR = 0.0
 
 
 def effect_profile(shape, horizon, duration):
-    """Per-step multiplier on the hop-0 magnitude: `decay` halves every
-    `duration` bins, `plateau` holds for `duration` bins then stops."""
+    """`decay` halves every `duration` bins; `plateau` holds for `duration` bins."""
     step = np.arange(horizon, dtype="float64")
     return 0.5 ** (step / duration) if shape == "decay" else (step < duration).astype("float64")
 
 
-def inject(
-    reference, edge_index, events, magnitude, hops, hop_decay, shape, duration, placement, seed
-):
-    """Inject `events` slowdowns into `reference`'s usable windows.
-
-    The slowdown is `magnitude` mph at the event road and `hop_decay ** hop` of
-    that on each exclusive ring out to `hops`. `hop_decay=0` is the null: a real
-    crash-road effect and a true, labelled zero on both outer rings.
-    `placement="congested"` draws from the slowest third of candidates by
-    pre-event mean, the selection pattern a matched estimator must survive.
-    Candidates are a random subsample of 50 per requested event, and an event
-    claims its whole span, so a short split yields fewer events than requested;
-    `settings` records both counts and the benchmark prints the shortfall.
-    Returns the treated grid, one row per event, one truth row per observed
-    affected cell, and the settings.
-    """
-    rng = np.random.default_rng(seed)
+def inject(reference, edge_index, cfg):
+    """`cfg['events']` slowdowns of `magnitude` mph on a usable road and `hop_decay **
+    hop` of it on each exclusive ring (zero rings are labelled), spans disjoint;
+    `congested` placement draws from the slowest third. Fewer events on a short split."""
+    rng = np.random.default_rng(cfg["seed"])
     untreated = reference.values.numpy()
     values = untreated.copy()
     history, horizon = reference.history, reference.horizon
     observed = np.isfinite(untreated)
-    # A ring cell must be crash-free too: a real crash three hops out dirties the
-    # ring while leaving the event road clean, and the control arm demands clean.
-    clean = reference.clean.numpy()
+    clean = reference.clean.numpy()  # a ring road may carry a real crash the event road did not
     origins = reference.origins.numpy()
-    profile = effect_profile(shape, horizon, duration)
-    rings = hop_rings(edge_index, reference.num_roads, hops)
+    profile = effect_profile(cfg["shape"], horizon, cfg["duration"])
+    rings = hop_rings(edge_index, reference.num_roads, cfg["hops"])
 
     window_of, road_of = reference.usable.numpy().nonzero()
-    pool = rng.permutation(len(window_of))[: events * 50]
-    if placement == "congested":
+    pool = rng.permutation(len(window_of))[: cfg["events"] * 50]
+    if cfg["placement"] == "congested":
         pre_mean = np.array(
             [
                 np.nanmean(untreated[origins[w] - history + 1 : origins[w] + 1, r])
@@ -76,7 +50,7 @@ def inject(
     claimed = np.zeros(values.shape[0], dtype=bool)
     rows, chosen = [], []
     for index in pool:
-        if len(chosen) == events:
+        if len(chosen) == cfg["events"]:
             break
         window, road = int(window_of[index]), int(road_of[index])
         origin = int(origins[window])
@@ -86,18 +60,17 @@ def inject(
         if claimed[guard].any():
             continue
         claimed[guard] = True
-        size = float(rng.uniform(*magnitude))
+        size = float(rng.uniform(*cfg["magnitude"]))
         event_id = f"SYN{len(chosen):05d}"
-        for hop in range(hops + 1):
+        for hop in range(cfg["hops"] + 1):
             ring = rings[hop][road]
             if hop:
                 ring = np.setdiff1d(ring, rings[hop - 1][road])
-            for step, want in enumerate(size * hop_decay**hop * profile):
+            for step, want in enumerate(size * cfg["hop_decay"] ** hop * profile):
                 bin_ = origin + 1 + step
                 seen = ring[observed[bin_, ring] & clean[bin_, ring]]
                 if not len(seen):
                     continue
-                # `want == 0` is labelled, not skipped, so an off-period overshoot is scored.
                 before = untreated[bin_, seen]
                 after = np.maximum(before - want, FLOOR)
                 values[bin_, seen] = after
@@ -118,25 +91,11 @@ def inject(
         chosen.append({"event_id": event_id, "origin": origin, "road": road, "magnitude": size})
     if not chosen:
         raise ValueError("no candidate window could take a disruption")
-    settings = {
-        "events": len(chosen),
-        "requested_events": events,
-        "magnitude": list(magnitude),
-        "hops": hops,
-        "hop_decay": hop_decay,
-        "shape": shape,
-        "duration": duration,
-        "placement": placement,
-        "seed": seed,
-        "floor_mph": FLOOR,
-        "profile": [round(float(p), 6) for p in profile],
-    }
-    return values, pd.DataFrame(chosen), pd.DataFrame(rows), settings
+    return values, pd.DataFrame(chosen), pd.DataFrame(rows)
 
 
 def exposure_labels(truth, shape):
-    """`[bins, roads]` exposure states for the injected events, as `EXPOSURES`
-    indexes them: ring `hop` becomes label `hop + 1`."""
+    """`[bins, roads]` exposure index for the injected events: ring `hop` is `hop + 1`."""
     grid = np.zeros(shape, dtype=np.int8)
     bins = truth["origin"].to_numpy() + truth["minutes"].to_numpy() // BIN_MINUTES
     grid[bins, truth["road"].to_numpy()] = truth["hop"].to_numpy() + 1
@@ -144,9 +103,7 @@ def exposure_labels(truth, shape):
 
 
 def treated_windows(reference, values, events, truth):
-    """Event windows over the treated grid, scoring every road a disruption
-    reached. `usable` broadcasts over the horizon, so a scored road may have steps
-    with no truth label; `effect_recovery` inner-joins them away."""
+    """Event windows over the treated grid, scoring every road a disruption reached."""
     usable = np.zeros((len(events), reference.num_roads), dtype=bool)
     position = {event: i for i, event in enumerate(events["event_id"])}
     usable[[position[e] for e in truth["event_id"]], truth["road"].to_numpy()] = True
@@ -156,11 +113,8 @@ def treated_windows(reference, values, events, truth):
 
 
 def matched_controls(reference, events, truth, fitted, controls, seed):
-    """Untreated controls for every road a disruption reached, by the same rule
-    as a real crash's controls (`events.control_finder`), never a fitted cell.
-    They read the untreated grid, so they measure the forecaster's own bias
-    where nothing happened and the prediction does not cancel. The held-out span
-    must exceed a week or no control exists."""
+    """Untreated controls for every road a disruption reached, by the real-crash
+    rule and never a fitted cell; one window per distinct origin."""
     eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))
@@ -176,7 +130,6 @@ def matched_controls(reference, events, truth, fitted, controls, seed):
         raise ValueError(
             "no disruption road has an eligible control; the held-out split is too short"
         )
-    # One window per distinct origin, unmasking every road wanted there.
     origins = np.unique(table["origin"].to_numpy())
     only = np.zeros((len(origins), reference.num_roads), dtype=bool)
     only[np.searchsorted(origins, table["origin"].to_numpy()), table["road"].to_numpy()] = True

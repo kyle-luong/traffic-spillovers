@@ -1,15 +1,9 @@
 """Graph learning for counterfactual estimation of traffic accident spillovers.
 
-    python run.py prepare   --out outputs/runA
-    python run.py event     --out outputs/runA
-    python run.py main      --out outputs/runA --device cuda
-    python run.py benchmark --out outputs/runA --device cuda
-    python run.py graph-ablation --task 3 --out outputs/runA --device cuda
-    python run.py report    --out outputs/runA
-    python run.py smoke     --out outputs/smoke     # every stage's first arm, on mock tables
-    python run.py stages                             # stage, Slurm shape, arm count
-
-The experiments live in `traffic_spillovers/experiments.py`; this only dispatches.
+python run.py prepare|forecast|event|event-nozero|graph-ablation|treatment|matching|report
+              [--task N] [--out DIR] [--data-dir DIR] [--device cpu|cuda]
+python run.py smoke --out DIR      # every stage's first arm on mock tables
+python run.py stages               # stage, Slurm shape, arm count
 """
 
 import argparse

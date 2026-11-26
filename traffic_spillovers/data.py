@@ -21,9 +21,7 @@ LOCAL_TZ = "America/Chicago"  # the portal publishes naive local timestamps
 
 PORTAL = "https://data.cityofchicago.org/resource"
 SPEEDS = "4g9f-3jbs"
-# The archive's verified bulk coverage (checked 2026-11-22), not its metadata
-# extremes, which a stray snapshot pushes nine months wider than the data.
-ARCHIVE = (date(2024, 6, 11), date(2026, 5, 1))
+ARCHIVE = (date(2024, 6, 11), date(2026, 5, 1))  # verified bulk coverage, not the metadata extremes
 CRASHES = "85ca-t3if"
 CRASH_COLUMNS = (
     "crash_record_id,crash_date,crash_type,damage,street_no,"
@@ -62,8 +60,7 @@ def months(start, end):
 
 
 def fetch_speeds(start, end, data_dir):
-    """One request per month, resumable: a single wide request truncates silently
-    at its row limit, and calendar 2025 alone holds 53.6M rows."""
+    """One resumable request per month: a wide request truncates silently at its limit."""
     if date.fromisoformat(start) < ARCHIVE[0] or date.fromisoformat(end) > ARCHIVE[1]:
         raise ValueError(f"[{start}, {end}) lies outside the archive's coverage {ARCHIVE}")
     chunks = data_dir / "speed-chunks"
@@ -80,9 +77,7 @@ def fetch_speeds(start, end, data_dir):
 
 
 def fetch_crashes(start, end, data_dir):
-    path = (
-        data_dir / f"chicago-crashes_{start}_{end}.csv"
-    )  # named by window, never reused across one
+    path = data_dir / f"chicago-crashes_{start}_{end}.csv"
     if not path.is_file():
         where = f"crash_date >= '{start}T00:00:00' AND crash_date < '{end}T00:00:00'"
         _get(_soda(CRASHES, CRASH_COLUMNS, where), path)
@@ -100,10 +95,8 @@ def _timestamps(values):
 
 
 def csv_to_parquet(sources, destination, kind, window):
-    """Stream portal CSVs into `date=` partitions, recording the window and the
-    rows each source contributed. Negative and nonnumeric speeds become null:
-    Chicago's `-1` means no estimate was published, not a stopped road. The
-    replacement is staged so a failure leaves an existing dataset intact."""
+    """Stream portal CSVs into `date=` partitions, staged so a failure leaves an
+    existing dataset intact. Negative speeds (Chicago's `-1`, no estimate) become null."""
     time_column = "time" if kind == "speeds" else "crash_date"
     rows = dict.fromkeys((s.name for s in sources), 0)
     options = ds.ParquetFileFormat().make_write_options(compression="zstd")
@@ -163,9 +156,8 @@ def csv_to_parquet(sources, destination, kind, window):
 
 
 def dataset_manifest(path, kind, window):
-    """The manifest, checked for the intended kind and window, every file on disk,
-    and a nonempty conversion of every source -- every month, for speeds. A row
-    count with endpoint dates would pass an extract missing an interior month."""
+    """The manifest, checked for kind, window, every file on disk and a nonempty
+    conversion of every source (every month, for speeds)."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
@@ -188,8 +180,7 @@ def dataset_manifest(path, kind, window):
 
 
 def ensure_datasets(speed_window, crash_window, data_dir):
-    """The one acquisition path: fetch and convert whatever does not already
-    cover its window completely. Never downloads over a valid dataset."""
+    """Fetch and convert whatever does not already cover its window completely."""
     speeds = data_dir / "parquet" / "chicago-speeds-history"
     crashes = data_dir / "parquet" / "chicago-crashes"
     for kind, destination, window, fetch in (
@@ -205,8 +196,7 @@ def ensure_datasets(speed_window, crash_window, data_dir):
 
 
 def load_speed_dataset(path, window):
-    """The long `speeds` table over `[start, end)`, pruning whole `date`
-    partitions before any file is opened."""
+    """The long `speeds` table over `[start, end)`, pruning whole `date` partitions first."""
     start, end = (pd.Timestamp(edge) for edge in window)
     selection = (
         (ds.field("date") >= start.date().isoformat())
@@ -229,9 +219,7 @@ def load_crash_dataset(path, window):
 
 
 def load_tables(path):
-    """The four contract tables. A missing speed must arrive as NaN, never as
-    the `-1` Chicago publishes: a sentinel read as a speed is a standstill in
-    every estimate, so negatives are nulled here, once, at the boundary."""
+    """The four contract tables; a `-1` speed sentinel is nulled here, once."""
     tables = {}
     for name, columns in TABLES.items():
         file = Path(path) / f"{name}.parquet"
@@ -261,8 +249,7 @@ def align_grid(speeds, segment_ids):
 
 
 def local_time(times):
-    """Naive input is already local; getting this backwards puts every clock
-    feature hours out of phase."""
+    """Naive input is already local; converting it would shift every clock feature."""
     return times if times.tz is None else times.tz_convert(LOCAL_TZ)
 
 
@@ -280,9 +267,7 @@ def file_digest(path):
 
 
 def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
-    """Contract tables for the smoke test and the offline tests: a grid of roads,
-    a diurnal series with autocorrelated noise and gaps, and crashes that shock
-    the road and its neighbours. Nothing here is evidence about Chicago."""
+    """Contract tables for the smoke test and the offline tests; not evidence about Chicago."""
     rng = np.random.default_rng(seed)
     ids = np.arange(rows * cols, dtype="int64") + 1
     node = ids.reshape(rows, cols)

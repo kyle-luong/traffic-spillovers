@@ -1,10 +1,5 @@
-"""The frozen experiment matrix and the execution of each stage.
-
-`FROZEN` is the only place a reported setting lives; an arm lists only what it
-changes. Every output directory gets a `summary.json` with the effective
-settings, the code revision and the processed-table digests it rests on, and a
-`.done` marker that the submitter and the report read.
-"""
+"""The frozen experiment matrix and the execution of each stage. `FROZEN` is the
+only place a reported setting lives; an arm lists only what it changes."""
 
 import json
 import random
@@ -26,7 +21,14 @@ from traffic_spillovers.data import (
     mock_tables,
     write_tables,
 )
-from traffic_spillovers.events import build_windows, event_datasets, fitted_cells, processed_tables
+from traffic_spillovers.events import (
+    build_windows,
+    event_datasets,
+    fitted_cells,
+    pre_event_stats,
+    processed_tables,
+    views,
+)
 from traffic_spillovers.graph import GRAPH_FEATURES, ablate_edges, build_road_graph
 from traffic_spillovers.models import (
     CAPACITY,
@@ -42,8 +44,10 @@ from traffic_spillovers.synthetic import exposure_labels, inject, matched_contro
 
 FROZEN = {
     "speed_window": ("2024-07-01", "2026-04-01"),
-    # Crashes start a day earlier, so a boundary crash still contaminates the first bins.
-    "crash_window": ("2024-06-30", "2026-04-01"),
+    "crash_window": (
+        "2024-06-30",
+        "2026-04-01",
+    ),  # a day earlier: a boundary crash still contaminates
     "history": 12,
     "horizon": 6,
     "stride": 1,
@@ -70,20 +74,46 @@ FROZEN = {
     "shape": "decay",
     "duration": 2.0,
     "placement": "uniform",
+    "injections": ("B0",),
 }
 SEEDS = (42, 43, 44)
+#: Benchmark 0 is the frozen injection; 1 a true zero on the outer rings; 2 the
+#: plateau shape; 3 confounded placement. (Not "null": pandas reads it back as NaN.)
+SCENARIOS = {
+    "B0": {},
+    "B1-null": {"hop_decay": 0.0},
+    "B2-plateau": {"shape": "plateau", "duration": 3.0},
+    "B3-congested": {"placement": "congested"},
+}
+ALL_SCENARIOS = tuple(SCENARIOS)
 
-#: stage -> (action, Slurm shape, arms). Each arm names its output directory.
+#: stage -> (action, Slurm shape, arms). Within a seed every injection shares the
+#: same fitted models, so the forecasters, the residual estimate and Benchmarks
+#: 0-3 run as one arm per seed.
 STAGES = {
     "prepare": ("prepare", "cpu", [{"name": "audit"}]),
-    "main": ("forecast", "gpu", [{"name": "main"}]),
+    "forecast": (
+        "forecast",
+        "gpu",
+        [
+            {"name": "forecast/seed42", "injections": ALL_SCENARIOS},
+            *[
+                {
+                    "name": f"forecast/seed{s}",
+                    "seed": s,
+                    "effect_model": None,
+                    "injections": ALL_SCENARIOS[1:],
+                }
+                for s in SEEDS[1:]
+            ],
+        ],
+    ),
     "event": ("event", "cpu", [{"name": "event"}]),
     "event-nozero": ("event", "cpu", [{"name": "event-nozero", "drop_zero_speed": True}]),
-    "benchmark": ("benchmark", "gpu", [{"name": "benchmark"}]),
-    # RQ2 / Workstream B. Both error kinds from one arm on one injection, so the
-    # benchmark rather than a bare forecast. One topology draw (`graph_seed`).
+    # RQ2: real / none / permuted topology at matched capacity, graph-derived
+    # features off, one topology draw; gcn at three seeds, stgcn at one.
     "graph-ablation": (
-        "benchmark",
+        "forecast",
         "gpu",
         [
             {
@@ -92,16 +122,17 @@ STAGES = {
                 "static_features": ("length_m",),
                 "graph_ablation": topology,
                 "seed": seed,
+                "effect_model": None,
             }
             for model, seeds in (("gcn", SEEDS), ("stgcn", (42,)))
             for seed in seeds
             for topology in ("real", "none", "permuted")
         ],
     ),
-    # RQ3 / Workstream C. Both arms in one job per seed share an injection; both
-    # get the neighbourhood summary, so only message passing differs.
+    # RQ3: exposure-conditioned pair beside the residual method, sharing one
+    # injection and the neighbourhood summary per seed.
     "treatment": (
-        "benchmark",
+        "forecast",
         "gpu",
         [
             {
@@ -109,11 +140,11 @@ STAGES = {
                 "models": ("treatment_mlp", "treatment_gcn", "gcn"),
                 "neighbour_hops": 1,
                 "seed": seed,
+                "effect_model": None,
             }
             for seed in SEEDS
         ],
     ),
-    # Workstream A matching-rule sensitivity, reported beside the default.
     "matching": (
         "event",
         "cpu",
@@ -126,29 +157,12 @@ STAGES = {
             {"name": "matching/matched-target", "match_target": True},
         ],
     ),
-    # Workstream D: Benchmark 1 is the null, 2 the plateau shape, 3 confounded placement.
-    "synthetic-scenarios": (
-        "benchmark",
-        "gpu",
-        [
-            {"name": f"synthetic-scenarios/{label}-seed{seed}", "seed": seed, **override}
-            for label, override in (
-                ("null", {"hop_decay": 0.0}),
-                ("plateau", {"shape": "plateau", "duration": 3.0}),
-                ("congested", {"placement": "congested"}),
-            )
-            for seed in SEEDS
-        ],
-    ),
     "report": ("report", "small", [{"name": "paper"}]),
 }
 
 
 def settings(stage, task, **override):
-    """One arm's effective settings. An ablation arm may not carry graph-derived
-    inputs: `degree`, `betweenness` and the neighbour-mean channel are built from
-    the real graph and are not permuted, so they would describe a graph the
-    model no longer has."""
+    """One arm's effective settings; an ablation arm may not carry graph-derived inputs."""
     action, _, arms = STAGES[stage]
     cfg = {**FROZEN, **override, **arms[task]}
     if cfg["graph_ablation"] != "real" and (
@@ -165,34 +179,30 @@ def set_seed(seed):
 
 
 def code_version():
-    """`REVISION`, written beside `run.py` by `hpc/submit.sh`, else the checkout."""
+    """`REVISION` beside `run.py` in a submitted snapshot, else the checkout's."""
     revision = Path(__file__).resolve().parents[1] / "REVISION"
     if revision.is_file():
         return revision.read_text().strip()
-    try:
-        describe = ["git", "describe", "--always", "--dirty"]
-        return subprocess.run(
-            describe, cwd=revision.parent, capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
+    describe = ["git", "describe", "--always", "--dirty"]
+    return subprocess.run(
+        describe, cwd=revision.parent, capture_output=True, text=True, check=True
+    ).stdout.strip()
 
 
 def write_summary(root, out, cfg, extra):
-    provenance = root / "provenance.json"
+    """Effective settings, capacity, code revision and the run's data provenance."""
     record = {
         "settings": cfg,
         "capacity": CAPACITY,
         "code": code_version(),
-        "data": json.loads(provenance.read_text()) if provenance.is_file() else None,
+        "data": json.loads((root / "provenance.json").read_text()),
         **extra,
     }
     (out / "summary.json").write_text(json.dumps(record, indent=2, default=str) + "\n")
 
 
 def prepared(root, cfg):
-    """The processed tables exist, match the digests provenance recorded, and
-    were built for this study's windows. An empty or altered file fails."""
+    """Processed tables exist, match provenance's digests and were built for this window."""
     record = root / "provenance.json"
     if not record.is_file():
         return False
@@ -210,10 +220,8 @@ def prepared(root, cfg):
 
 
 def prepare(cfg, root, out, data_dir):
-    """Acquire what is missing, load the study speeds once, build the frozen road
-    graph over the roads they observe, join the contract tables and record
-    provenance last; a complete preparation touches neither the network nor the
-    raw data again. Then the eligibility audit."""
+    """Acquire, build the frozen graph over the roads the study speeds observe,
+    join the contract tables, record provenance last; then the eligibility audit."""
     processed = root / "processed"
     if not prepared(root, cfg):
         speeds_dir, crashes_dir = ensure_datasets(
@@ -240,8 +248,9 @@ def prepare(cfg, root, out, data_dir):
     sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
-    events, controls, _, _ = event_datasets(
-        train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"]
+    stats = pre_event_stats(train.values.numpy(), train.history)
+    events, controls = event_datasets(
+        train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"], stats
     )
     audit = pd.read_parquet(processed / "crash_audit.parquet")
     funnel = results.coverage_funnel(audit, train, segment_ids, edge_index, events)
@@ -267,67 +276,110 @@ def prepare(cfg, root, out, data_dir):
 
 
 def forecast(cfg, root, out, device):
-    """Train the required forecasters on identical splits; with an `effect_model`,
-    its paired crash-minus-matched-control residual estimate on real crashes."""
+    """Fit the arm's models once; then the forecast table, with an `effect_model` the
+    paired residual estimate on real crashes, and known-effect recovery for every
+    injection (`corrected` subtracts the bias on matched controls, `raw` does not)."""
     tables = load_tables(root / "processed")
-    sets, edge_index = build_windows(tables, cfg)
-    train = sets["train"]
+    conditioned = any(name in TREATMENT for name in cfg["models"])
+    sets, edge_index = build_windows(tables, cfg, label_exposure=conditioned)
+    train, test = sets["train"], sets["test"]
     edges = ablate_edges(edge_index, train.num_roads, cfg["graph_ablation"], cfg["graph_seed"])
-    metrics, fitted = {}, {}
+    factual = {name: data.factual() for name, data in sets.items()} if conditioned else None
+    fitted, metrics = {}, {}
     for name in cfg["models"]:
         set_seed(cfg["seed"])  # per model, so a subset reproduces the full list
         print(f"training {name}", flush=True)
-        fitted[name] = fit(
-            build_model(name, train), sets, edges, cfg["epochs"], cfg["patience"], device
-        )
-        metrics[name] = evaluate(fitted[name], sets["test"], edges, device)
+        supervision = factual if name in TREATMENT else sets
+        model = build_model(name, supervision["train"])
+        fitted[name] = fit(model, supervision, edges, cfg["epochs"], cfg["patience"], device)
+        metrics[name] = evaluate(fitted[name], test, edges, device)
         print(f"  {name:16s} test MAE {metrics[name]['mae']:6.3f}")
     results.forecast_table(metrics).to_csv(out / "results.csv", index=False)
+    summary = {"windows": {name: len(data) for name, data in sets.items()}, "metrics": metrics}
 
-    estimate = None
     if cfg["effect_model"]:
         segment_ids = np.sort(tables["segments"]["segment_id"].unique())
-        events, controls, event_set, control_set = event_datasets(
-            train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"]
+        stats = pre_event_stats(train.values.numpy(), train.history)
+        events, controls = event_datasets(
+            train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"], stats
         )
         keys = ["origin", "road", "crash_record_id", "segment_id"]
         arms = [
-            effects(fitted[cfg["effect_model"]], data_set, edges, device).merge(
+            effects(fitted[cfg["effect_model"]], views(train, frame), edges, device).merge(
                 frame[keys].drop_duplicates(subset=["origin", "road"]),
                 on=["origin", "road"],
                 validate="m:1",
             )
-            for data_set, frame in ((event_set, events), (control_set, controls))
+            for frame in (events, controls)
         ]
         estimate = causal.placebo_corrected(*arms)
         estimate.to_csv(out / "effect_estimate.csv", index=False)
         print(estimate.to_string(index=False))
-    write_summary(
-        root,
-        out,
-        cfg,
-        {
-            "windows": {name: len(data) for name, data in sets.items()},
-            "metrics": metrics,
-            "effect_mph": None
-            if estimate is None
-            else estimate.set_index("minutes").effect.to_dict(),
-        },
-    )
+        summary["effect_mph"] = estimate.set_index("minutes").effect.to_dict()
+
+    recovery, injected = [], {}
+    trained_cells = fitted_cells(train)
+    for scenario in cfg["injections"]:
+        values, events, truth = inject(test, edge_index, {**cfg, **SCENARIOS[scenario]})
+        pairs, control_windows = matched_controls(
+            test, events, truth, trained_cells, cfg["controls"], cfg["seed"]
+        )
+        treated = treated_windows(test, values, events, truth)
+        if conditioned:
+            treated.exposure = torch.from_numpy(exposure_labels(truth, values.shape)).long()
+        identity = events[["event_id", "origin"]]
+        for name, model in fitted.items():
+            if name in TREATMENT:
+                contrast = exposure_effects(model, treated, edges, device).merge(
+                    identity, on="origin"
+                )
+                scored = {"exposure-head": contrast.rename(columns={"effect": "estimated"})}
+            else:
+                event_arm = effects(model, treated, edges, device).merge(identity, on="origin")
+                corrected = causal.control_corrected(
+                    event_arm, effects(model, control_windows, edges, device), pairs
+                )
+                scored = {
+                    "corrected": corrected,
+                    "raw": corrected.assign(estimated=corrected.effect),
+                }
+            for estimator, frame in scored.items():
+                recovery.append(
+                    causal.effect_recovery(frame, truth).assign(
+                        scenario=scenario, model=name, estimator=estimator
+                    )
+                )
+        truth.to_csv(out / f"truth_{scenario}.csv", index=False)
+        injected[scenario] = {
+            "events": len(events),
+            "requested": cfg["events"],
+            "cells": len(truth),
+            "control_pairs": len(pairs),
+        }
+        print(f"{scenario}: {len(events)} of {cfg['events']} events, {len(truth):,} cells")
+    if recovery:
+        table = pd.concat(recovery, ignore_index=True)
+        order = ["scenario", "model", "estimator", "group", "value"]
+        table[order + [c for c in table.columns if c not in order]].to_csv(
+            out / "effect_recovery.csv", index=False
+        )
+    write_summary(root, out, cfg, {**summary, "injected": injected})
 
 
 def event(cfg, root, out):
-    """The matched event study and its diagnostics; no forecaster, so `held_out=False`."""
+    """The matched event study and its diagnostics; no forecaster, so no held-out rule."""
     tables = load_tables(root / "processed")
     sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
-    table, pairs, _, _ = event_datasets(
+    stats = pre_event_stats(train.values.numpy(), train.history)
+    table, pairs = event_datasets(
         train,
         tables["crashes"],
         segment_ids,
         cfg["controls"],
         cfg["seed"],
+        stats,
         held_out=False,
         match_pre_event=not cfg["random_controls"],
         match_hops=cfg["match_hops"],
@@ -339,7 +391,7 @@ def event(cfg, root, out):
 
     reported = causal.reported_cells(tables["crashes"], train.times, segment_ids)
     did, availability, dropped = causal.event_study(
-        train, events, controls, edge_index, cfg["hops"], reported, cfg["match_target"]
+        train, events, controls, edge_index, cfg["hops"], stats, reported, cfg["match_target"]
     )
     available = causal.summarise(did)
     cohort = causal.fixed_cohort(did)
@@ -353,7 +405,7 @@ def event(cfg, root, out):
         "effect_against_placebo": checked,
         "pre_trends": placebo,
         "covariate_balance": causal.covariate_balance(
-            train, events, controls, tables["segments"], segment_ids
+            train, events, controls, tables["segments"], segment_ids, stats
         ),
         "availability": availability,
         "attrition": pd.DataFrame(
@@ -381,103 +433,8 @@ def event(cfg, root, out):
     )
 
 
-def benchmark(cfg, root, out, device):
-    """Known-effect recovery. `corrected` subtracts the forecaster's bias on
-    matched untreated controls -- the estimator available for a real crash; `raw`
-    is the bare residual, whose error is the forecast error algebraically. Both
-    are scored on the same cells. Injection stays on the real graph."""
-    tables = load_tables(root / "processed")
-    conditioned = [name for name in cfg["models"] if name in TREATMENT]
-    sets, edge_index = build_windows(tables, cfg, label_exposure=bool(conditioned))
-    train, test = sets["train"], sets["test"]
-    edges = ablate_edges(edge_index, train.num_roads, cfg["graph_ablation"], cfg["graph_seed"])
-
-    values, events, truth, injected = inject(
-        test,
-        edge_index,
-        cfg["events"],
-        cfg["magnitude"],
-        cfg["hops"],
-        cfg["hop_decay"],
-        cfg["shape"],
-        cfg["duration"],
-        cfg["placement"],
-        cfg["seed"],
-    )
-    pairs, control_windows = matched_controls(
-        test, events, truth, fitted_cells(train), cfg["controls"], cfg["seed"]
-    )
-    treated = treated_windows(test, values, events, truth)
-    identity = events[["event_id", "origin"]]
-    if conditioned:
-        treated.exposure = torch.from_numpy(exposure_labels(truth, values.shape)).long()
-        factual = {name: data.factual() for name, data in sets.items()}
-    print(
-        f"injected {injected['events']} of {cfg['events']}; "
-        f"{len(truth):,} labelled cells, {len(pairs):,} control pairs"
-    )
-
-    recovery, forecast_metrics = [], {}
-    for name in cfg["models"]:
-        set_seed(cfg["seed"])
-        supervision = factual if name in TREATMENT else sets
-        model = fit(
-            build_model(name, supervision["train"]),
-            supervision,
-            edges,
-            cfg["epochs"],
-            cfg["patience"],
-            device,
-        )
-        forecast_metrics[name] = evaluate(model, test, edges, device)
-        if name in TREATMENT:
-            contrast = exposure_effects(model, treated, edges, device).merge(identity, on="origin")
-            scored = {"exposure-head": contrast.rename(columns={"effect": "estimated"})}
-        else:
-            event_arm = effects(model, treated, edges, device).merge(identity, on="origin")
-            corrected = causal.control_corrected(
-                event_arm, effects(model, control_windows, edges, device), pairs
-            )
-            scored = {"corrected": corrected, "raw": corrected.assign(estimated=corrected.effect)}
-        for estimator, frame in scored.items():
-            recovery.append(
-                causal.effect_recovery(frame, truth).assign(model=name, estimator=estimator)
-            )
-        pooled = recovery[-1].iloc[0]
-        print(
-            f"{name:16s} forecast MAE {forecast_metrics[name]['mae']:6.3f}  "
-            f"effect MAE {pooled.effect_mae:6.3f}  bias {pooled.bias_mph:+.3f}"
-        )
-
-    table = pd.concat(recovery, ignore_index=True)
-    order = ["model", "estimator", "group", "value"]
-    table[order + [c for c in table.columns if c not in order]].to_csv(
-        out / "effect_recovery.csv", index=False
-    )
-    pd.DataFrame(
-        [
-            {"model": n, **{k: v for k, v in m.items() if k != "mae_by_minutes"}}
-            for n, m in forecast_metrics.items()
-        ]
-    ).to_csv(out / "forecast.csv", index=False)
-    truth.to_csv(out / "truth.csv", index=False)
-    events.to_csv(out / "events.csv", index=False)
-    pairs.to_csv(out / "controls.csv", index=False)
-    write_summary(
-        root,
-        out,
-        cfg,
-        {
-            "benchmark": injected,
-            "labelled_cells": int(len(truth)),
-            "control_windows": int(len(control_windows)),
-            "forecast": forecast_metrics,
-        },
-    )
-
-
 def run(stage, task, root, data_dir, device, **override):
-    """One arm, then its `.done` marker. A failed arm never reaches the marker."""
+    """One arm, then its `.done` marker; a failed arm never reaches the marker."""
     action, cfg = settings(stage, task, **override)
     set_seed(cfg["seed"])
     out = root / "run" / cfg["name"]
@@ -488,8 +445,6 @@ def run(stage, task, root, data_dir, device, **override):
         forecast(cfg, root, out, device)
     elif action == "event":
         event(cfg, root, out)
-    elif action == "benchmark":
-        benchmark(cfg, root, out, device)
     else:
         print(results.collect(root / "run", out, STAGES).to_string(index=False))
     (root / "run" / ".done").mkdir(exist_ok=True)
@@ -499,11 +454,17 @@ def run(stage, task, root, data_dir, device, **override):
 
 
 def smoke(root, device):
-    """Every stage's first arm on mock tables at one epoch, then the report, which
-    then shows each multi-arm stage as partial. Rehearses the matrix itself."""
+    """Every stage's first arm on mock tables at one epoch, then the report."""
     if device == "cuda":
         assert torch.cuda.is_available(), "CUDA unavailable; refusing a CPU fallback"
-    write_tables(mock_tables(rows=3, cols=3, days=90, crashes=60, seed=42), root / "processed")
+    processed = write_tables(
+        mock_tables(rows=3, cols=3, days=90, crashes=60, seed=42), root / "processed"
+    )
+    provenance = {
+        "window": "mock",
+        "tables": {n: file_digest(processed / f"{n}.parquet") for n in TABLES},
+    }
+    (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     for stage in STAGES:
         if stage != "prepare":
             print(f"\n=== smoke {stage} ===", flush=True)

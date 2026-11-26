@@ -32,11 +32,10 @@ of the window. Set `CHICAGO_DATA_APP_TOKEN` to use a portal token.
 ## Reproduce
 
 ```bash
-uv run python run.py prepare   --out outputs/runA               # fetch, graph, join, audit
-uv run python run.py event     --out outputs/runA               # matched event study (RQ1)
-uv run python run.py main      --out outputs/runA --device cuda # seven forecasters (RQ2)
-uv run python run.py benchmark --out outputs/runA --device cuda # known effects (RQ3)
-uv run python run.py report    --out outputs/runA               # result index and paper tables
+uv run python run.py prepare  --out outputs/runA               # fetch, graph, join, audit
+uv run python run.py event    --out outputs/runA               # matched event study (RQ1)
+uv run python run.py forecast --out outputs/runA --device cuda # forecasters, residual estimate, Benchmarks 0-3
+uv run python run.py report   --out outputs/runA               # result index and paper tables
 ```
 
 A stage with several arms takes `--task N`; `run.py stages` lists each stage's
@@ -48,16 +47,14 @@ and never fills a gap.
 
 | Stage | Arms | Adds |
 | --- | ---: | --- |
-| `main` | 1 | seven forecasters; the paired residual effect estimate on real crashes |
+| `forecast` | 3 | seven forecasters fitted once per seed; the paired residual estimate on real crashes (seed 42); known-effect recovery for Benchmark 0 (seed 42) and Benchmarks 1-3 null / plateau / congested (three seeds) on the same fitted models |
 | `event`, `event-nozero` | 1 | 0/1/2-hop effects, placebo, balance, availability, duration |
-| `benchmark` | 1 | known-effect recovery, Benchmark 0 |
 | `graph-ablation` | 12 | real / no-edge / permuted topology, gcn at three seeds, stgcn at one |
 | `treatment` | 3 | exposure-conditioned MLP and GNN beside the residual method |
 | `matching` | 6 | control-rule sensitivity: random ×3, 1-hop, 2-hop, target road |
-| `synthetic-scenarios` | 9 | Benchmark 1 null, 2 plateau, 3 congested placement, three seeds each |
 
-`uv run python run.py smoke --out outputs/smoke` runs every stage's first arm on
-mock tables; `uv run pytest -q` runs the checks.
+Twenty-eight arms, 42 model fits. `uv run python run.py smoke --out outputs/smoke`
+runs every stage's first arm on mock tables; `uv run pytest -q` runs the checks.
 
 ### Rivanna
 
@@ -66,13 +63,13 @@ bash hpc/submit.sh runA            # the whole matrix, from a clean commit
 bash hpc/submit.sh runA --resume   # retry the arms without a .done marker
 ```
 
-A run is one committed revision: `submit.sh` archives the tracked source into
-`outputs/hpc/runA/src` once and every job runs from it with the submit
-directory's locked environment. A resume is refused while any job of the run is
-queued or running, or from a different revision; it skips completed arms,
-retries failed or unfinished ones, and requeues the single report. Resources
-are fixed near the top of the script; `ACCOUNT` and `GPU_GRES` come from the
-environment.
+A run is one committed revision: `submit.sh` archives the tracked source and
+the segment geometry into `outputs/hpc/runA/src` once, links the frozen graph
+and the parquet datasets beside it, and every job runs from that snapshot with
+the submit directory's locked environment. A resume is refused while any job of
+the run is queued or running, or from a different revision; it skips completed
+arms, retries failed or unfinished ones, and requeues the single report. The
+account (`ml_at_uva`) and resources are fixed at the top of the script.
 
 ## Fixed settings
 
