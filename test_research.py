@@ -550,7 +550,7 @@ def test_submission_pins_the_revision_honours_the_directories_and_resumes_select
         "--array=1,2%2" in queued["forecast"][1] and "--array=11%2" in queued["graph-ablation"][1]
     )
     assert "--dependency" not in queued["event"][1]
-    assert (tmp_path / "uv.log").read_text().count("\n") == 1  # resume reuses the environment
+    assert (tmp_path / "uv.log").read_text() == f"sync --locked --project {out}/src\n" * 2
     (project / "README.md").write_text("changed\n")
     subprocess.run([*git, "commit", "-qam", "change"], cwd=project, check=True)
     done, _ = submit("--resume")

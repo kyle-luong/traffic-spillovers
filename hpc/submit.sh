@@ -25,8 +25,9 @@ else
     git -C "$(git rev-parse --show-toplevel)" archive "HEAD:$(git rev-parse --show-prefix)" | tar -x -C "$OUT_DIR/src"
     echo "$revision" > "$OUT_DIR/src/REVISION"
 fi
-# The snapshot's own environment, built once from its lockfile; jobs never touch uv.
-[[ -x $OUT_DIR/src/.venv/bin/python ]] || uv sync --locked --project "$OUT_DIR/src"
+# The snapshot's own environment from its lockfile; a no-op once complete, so an
+# interrupted first sync is finished here and jobs never touch uv.
+uv sync --locked --project "$OUT_DIR/src"
 matrix=$("$OUT_DIR/src/.venv/bin/python" "$OUT_DIR/src/run.py" stages)   # stage, shape, arms
 
 submit() {  # stage dependency -> job id; nothing when every arm is done
