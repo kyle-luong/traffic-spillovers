@@ -1,12 +1,11 @@
 """Checks for the guarantees the study rests on: leakage, exposure, identity,
-weighting, estimator arithmetic, synthetic truth, frozen settings, and that the
-matrix still runs, schedules and resumes. Coverage is not a goal."""
+weighting, estimator arithmetic, synthetic truth, frozen settings, preparation
+and report completeness, and that the matrix runs, schedules and resumes."""
 
 import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +14,7 @@ import pytest
 import torch
 
 from traffic_spillovers import causal, experiments, results
-from traffic_spillovers.data import FREQ, mock_tables
+from traffic_spillovers.data import FREQ, dataset_manifest, mock_tables
 from traffic_spillovers.events import (
     EXPOSURES,
     build_windows,
@@ -30,7 +29,7 @@ from traffic_spillovers.models import HistoricalMean, build_model, predict
 from traffic_spillovers.synthetic import inject, matched_controls
 
 ROOT = Path(__file__).resolve().parent
-WINDOW = dict(history=12, horizon=6, exposure_hops=2, stride=1)
+CFG = {**experiments.FROZEN, "static_features": ("length_m", "degree")}
 
 
 @pytest.fixture(scope="module")
@@ -40,7 +39,7 @@ def tables():
 
 @pytest.fixture(scope="module")
 def built(tables):
-    return build_windows(tables, **WINDOW, static_features=("length_m", "degree"))
+    return build_windows(tables, CFG)
 
 
 @pytest.fixture(scope="module")
@@ -135,7 +134,7 @@ def test_no_training_cell_is_crash_contaminated_and_inputs_are_masked(built):
 def test_splits_are_chronological_and_embargoed(built):
     sets, _ = built
     train, val, test = (sets[n].origins.numpy() for n in ("train", "val", "test"))
-    gap = WINDOW["history"] + WINDOW["horizon"]
+    gap = CFG["history"] + CFG["horizon"]
     assert val.min() - train.max() >= gap and test.min() - val.max() >= gap
 
 
@@ -219,7 +218,7 @@ def test_summarise_and_balance_weight_events_not_cells(built, tables):
 
 
 def test_the_event_study_recovers_a_known_shock_and_its_placebo_is_flat(line):
-    sets, edge_index = build_windows(line, **WINDOW, static_features=())
+    sets, edge_index = build_windows(line, {**CFG, "static_features": ()})
     train = sets["train"]
     events, pairs, _, _ = event_datasets(
         train, line["crashes"], np.arange(1, 6), 5, 42, held_out=False
@@ -249,13 +248,20 @@ def test_placebo_share_is_a_ratio_that_flags_a_zero_effect():
     )
 
 
-def test_corrected_estimates_average_within_a_crash_and_compose_exactly():
-    event = pd.DataFrame({"crash_record_id": ["A", "B"], "minutes": 10, "effect": [-2.0, -4.0]})
+def test_the_residual_estimate_is_paired_within_crash_over_the_common_cohort():
+    """Crash C has no observed control at this step, so it leaves the step rather
+    than being differenced against other crashes' controls; A's four controls
+    count once, through their mean."""
+    event = pd.DataFrame(
+        {"crash_record_id": ["A", "B", "C"], "minutes": 10, "effect": [-2.0, -4.0, -9.0]}
+    )
     control = pd.DataFrame(
         {"crash_record_id": ["A"] * 4 + ["B"], "minutes": 10, "effect": [1.0] * 4 + [-1.0]}
     )
     row = causal.placebo_corrected(event, control).iloc[0]
-    assert (row["crash"], row["control"], row["effect"], row["events"]) == (-3.0, 0.0, -3.0, 2)
+    assert (row["events"], row["n"]) == (2, 3)
+    assert (row["crash"], row["control"], row["effect"]) == (-3.0, 0.0, -3.0)
+    assert row["high"] - row["low"] == pytest.approx(2 * 1.96 * pd.Series([-3.0, -3.0]).sem())
     frame = pd.DataFrame(
         {
             "event_id": ["A"] * 10 + ["B"],
@@ -309,7 +315,7 @@ def test_the_null_labels_outer_rings_zero_and_controls_are_untreated_and_unfitte
 
 
 def test_the_treatment_model_reads_the_head_its_exposure_names(tables):
-    sets, edge_index = build_windows(tables, **WINDOW, static_features=(), label_exposure=True)
+    sets, edge_index = build_windows(tables, {**CFG, "static_features": ()}, label_exposure=True)
     train = sets["train"].factual()
     assert train.usable.all() and not sets["train"].usable.all()
     model = build_model("treatment_gcn", train).eval()
@@ -324,7 +330,7 @@ def test_the_treatment_model_reads_the_head_its_exposure_names(tables):
 # --- frozen configuration ---------------------------------------------------
 
 
-def test_the_frozen_settings_are_the_paper_settings():
+def test_the_frozen_settings_are_the_paper_settings(monkeypatch):
     f = experiments.FROZEN
     assert f["speed_window"] == ("2024-07-01", "2026-04-01") and f["crash_window"] == (
         "2024-06-30",
@@ -348,159 +354,219 @@ def test_the_frozen_settings_are_the_paper_settings():
         2.0,
     )
     assert (f["placement"], f["effect_model"], f["drop_zero_speed"]) == ("uniform", "gcn", False)
-    assert f["hops"] <= f["exposure_hops"]
     names = [arm["name"] for _, _, arms in experiments.STAGES.values() for arm in arms]
-    assert len(names) == len(set(names)) == 37
-    for task in range(len(experiments.STAGES["graph-ablation"][2])):
-        arm = experiments.settings("graph-ablation", task)
-        assert (
-            arm["static_features"] == ("length_m",)
-            and arm["neighbour_hops"] == 0
-            and arm["graph_seed"] == 42
-        )
+    assert len(names) == len(set(names)) == 36
+    for task in range(12):
+        _, arm = experiments.settings("graph-ablation", task)
+        assert arm["static_features"] == ("length_m",) and arm["graph_seed"] == 42
+    monkeypatch.setitem(experiments.STAGES["graph-ablation"][2][1], "neighbour_hops", 1)
+    with pytest.raises(ValueError, match="graph-derived"):
+        experiments.settings("graph-ablation", 1)
 
 
-# --- operations ------------------------------------------------------------
+# --- preparation, provenance and the report -------------------------------
 
 
-def test_a_nested_arm_finds_the_run_provenance(tmp_path):
-    (tmp_path / "provenance.json").write_text('{"tables": {"speeds": "abc"}}')
-    out = tmp_path / "run" / "graph-ablation" / "gcn-real-seed42"
-    out.mkdir(parents=True)
-    experiments.write_summary(tmp_path, out, {"seed": 42}, {})
-    assert json.loads((out / "summary.json").read_text())["data"] == {"tables": {"speeds": "abc"}}
-
-
-def test_preparation_is_complete_only_with_provenance_and_every_table(tmp_path):
+def test_preparation_needs_matching_digests_for_the_intended_window(tmp_path):
+    cfg = experiments.FROZEN
     processed = tmp_path / "processed"
     processed.mkdir()
-    (processed / "speeds.parquet").touch()
-    assert not experiments.prepared(tmp_path)  # a lone speeds.parquet proves nothing
     names = ["speeds", "crashes", "segments", "edges", "crash_audit"]
-    (tmp_path / "provenance.json").write_text(json.dumps({"tables": dict.fromkeys(names, "x")}))
-    assert not experiments.prepared(tmp_path)
     for name in names:
-        (processed / f"{name}.parquet").touch()
-    assert experiments.prepared(tmp_path)
+        (processed / f"{name}.parquet").write_bytes(name.encode())
+    digests = {n: experiments.file_digest(processed / f"{n}.parquet") for n in names}
+    window = [list(cfg["speed_window"]), list(cfg["crash_window"])]
+    record = tmp_path / "provenance.json"
+    record.write_text(json.dumps({"window": window, "tables": digests}))
+    assert experiments.prepared(tmp_path, cfg)
+    (processed / "speeds.parquet").write_bytes(b"")  # emptied or corrupted
+    assert not experiments.prepared(tmp_path, cfg)
+    (processed / "speeds.parquet").write_bytes(b"speeds")
+    record.write_text(
+        json.dumps({"window": [["2025-03-01", "2025-05-01"], window[1]], "tables": digests})
+    )
+    assert not experiments.prepared(tmp_path, cfg)  # another study's tables
+
+
+def test_a_conversion_must_cover_every_month_of_the_window(tmp_path):
+    window = ("2024-07-01", "2024-10-01")
+    (tmp_path / "x.parquet").touch()
+    rows = {"speeds_2024-07-01.csv": 5, "speeds_2024-08-01.csv": 5, "speeds_2024-09-01.csv": 5}
+    manifest = {
+        "kind": "speeds",
+        "window": list(window),
+        "rows_by_source": rows,
+        "parquet_files": 1,
+    }
+    (tmp_path / "_conversion.json").write_text(json.dumps(manifest))
+    assert dataset_manifest(tmp_path, "speeds", window)["rows_by_source"] == rows
+    manifest["rows_by_source"] = {
+        **rows,
+        "speeds_2024-08-01.csv": 0,
+    }  # an interior month came back empty
+    (tmp_path / "_conversion.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="2024-08-01"):
+        dataset_manifest(tmp_path, "speeds", window)
+    with pytest.raises(ValueError, match="not a complete"):
+        dataset_manifest(tmp_path, "speeds", ("2024-07-01", "2024-11-01"))
 
 
 def test_a_missing_frozen_graph_fails_instead_of_rebuilding(tmp_path):
     with pytest.raises(FileNotFoundError, match="frozen street network"):
-        build_road_graph(tmp_path, tmp_path, pd.DataFrame())
+        build_road_graph(tmp_path, np.array([1]), pd.DataFrame())
 
 
-def test_the_report_clears_stale_output_and_distinguishes_failed_from_missing(tmp_path):
-    run = tmp_path / "run"
-    (run / ".failed").mkdir(parents=True)
-    (run / ".failed" / "event-0").touch()
-    out = run / "paper"
-    out.mkdir()
-    (out / "stale.csv").write_text("old")
-    index = results.collect(run, out).set_index("source")
-    assert not (out / "stale.csv").exists()
-    assert index.loc[str(run / "event/effect_by_hop.csv"), "status"] == "failed"
-    assert index.loc[str(run / "main/results.csv"), "status"] == "missing"
+def _arm(run, name, stage, task, code="r1", tables="t1", recovery=True):
+    folder = run / name
+    folder.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "settings": {"seed": 42, "graph_ablation": "real"},
+        "code": code,
+        "data": {"tables": tables},
+    }
+    (folder / "summary.json").write_text(json.dumps(summary))
+    if recovery:
+        pd.DataFrame(
+            {"model": ["gcn"], "estimator": ["corrected"], "group": ["pooled"], "value": ["all"],
+             "effect_mae": [1.0], "bias_mph": [0.1]}
+        ).to_csv(folder / "effect_recovery.csv", index=False)  # fmt: skip
+        pd.DataFrame({"model": ["gcn"], "mae": [3.0]}).to_csv(folder / "forecast.csv", index=False)
+    (run / ".done").mkdir(exist_ok=True)
+    (run / ".done" / f"{stage}-{task}").touch()
 
 
-def test_the_matrix_runs_end_to_end_and_indexes_what_is_ready(tmp_path):
+def test_the_report_marks_partial_failed_stale_and_incompatible_stages(tmp_path):
+    run, out = tmp_path / "run", tmp_path / "run" / "paper"
+    arms = experiments.STAGES["graph-ablation"][2]
+    for task in range(6):
+        _arm(run, arms[task]["name"], "graph-ablation", task)
+    index = results.collect(run, out, experiments.STAGES).set_index("description")
+    assert index.loc["real/self-only/rewired arms", "status"] == "partial"
+    assert index.loc["real/self-only/rewired arms", "rows"] == 6
+    assert index.loc["seven-model held-out forecast error", "status"] == "missing"
+    for task in range(6, 12):
+        _arm(run, arms[task]["name"], "graph-ablation", task)
+    assert (
+        results.collect(run, out, experiments.STAGES)
+        .set_index("description")
+        .loc["real/self-only/rewired arms", "status"]
+        == "ready"
+    )
+    # A failed rerun leaves stale output beside a .failed marker: excluded, stage failed.
+    (run / ".failed").mkdir()
+    (run / ".failed" / "graph-ablation-3").touch()
+    index = results.collect(run, out, experiments.STAGES).set_index("description")
+    assert index.loc["real/self-only/rewired arms", "status"] == "failed"
+    assert index.loc["real/self-only/rewired arms", "rows"] == 11
+    (run / ".failed" / "graph-ablation-3").unlink()
+    _arm(run, arms[0]["name"], "graph-ablation", 0, code="r2")  # one arm from another revision
+    assert set(results.collect(run, out, experiments.STAGES)["status"]) == {"incompatible"}
+    # A broken rebuild leaves the previous report in place.
+    (run / arms[1]["name"] / "summary.json").write_text("not json")
+    before = sorted(p.name for p in out.iterdir())
+    with pytest.raises(json.JSONDecodeError):
+        results.collect(run, out, experiments.STAGES)
+    assert sorted(p.name for p in out.iterdir()) == before and "result_index.csv" in before
+
+
+def test_the_matrix_runs_end_to_end_and_the_index_reports_what_each_stage_reached(tmp_path):
     experiments.smoke(tmp_path, "cpu")
-    index = pd.read_csv(tmp_path / "run" / "paper" / "result_index.csv")
-    ready = set(index.loc[index.status == "ready", "description"])
-    assert {
-        "seven-model held-out forecast error",
-        "0/1/2-hop effects, available case",
-        "known-effect recovery, Benchmark 0",
+    index = pd.read_csv(tmp_path / "run" / "paper" / "result_index.csv").set_index("description")
+    assert index.loc["seven-model held-out forecast error", "status"] == "ready"
+    assert index.loc["0/1/2-hop effects, available case", "status"] == "ready"
+    assert index.loc["zero-speed sensitivity, event study", "status"] == "ready"
+    assert index.loc["known-effect recovery, Benchmark 0", "status"] == "ready"
+    assert index.loc["crash-to-road selection funnel", "status"] == "missing"  # no prepare on mock
+    for stacked in (
         "real/self-only/rewired arms",
         "exposure-conditioned arms",
         "matching-rule sensitivity",
-    } <= ready
-    assert "zero-speed sensitivity, event study" in set(
-        index.loc[index.status == "missing", "description"]
-    )
+        "Benchmarks 1-3 by hop and step",
+    ):
+        assert index.loc[stacked, "status"] == "partial" and index.loc[stacked, "rows"] >= 1
     assert (tmp_path / "run" / "paper" / "fig_ablation.png").is_file()
     summary = json.loads((tmp_path / "run" / "treatment" / "seed42" / "summary.json").read_text())
     assert summary["settings"]["neighbour_hops"] == 1 and summary["capacity"]["hidden"] == 64
+    assert (tmp_path / "run" / ".done" / "treatment-0").is_file()
 
 
-def test_submission_queues_the_dependency_graph_and_resume_is_selective(tmp_path):
-    """submit.sh against stub Slurm binaries: prepare first, every experiment
-    stage afterok prepare, one report afterany everything; then with .done
-    markers only the unfinished array indices are queued and prepare is skipped."""
+def test_submission_pins_the_revision_resumes_selectively_and_refuses_while_active(tmp_path):
+    """submit.sh against stub Slurm: one archived revision per run, dependencies,
+    GPU concurrency, completed arms skipped, failed arms retried, exactly one
+    report, refusal while jobs are active, refusal from another revision."""
     project = tmp_path / "project"
     shutil.copytree(
         ROOT,
         project,
-        ignore=shutil.ignore_patterns("outputs", ".venv", "__pycache__", ".git*", "paper"),
+        ignore=shutil.ignore_patterns("outputs", ".venv", "__pycache__", ".git", "*.zip"),
     )
     (project / "data" / "chicago_road_network.graphml").touch()
-    stubs = tmp_path / "bin"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], cwd=project, check=True)
+    subprocess.run([*git, "add", "-A"], cwd=project, check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], cwd=project, check=True)
+    stubs, calls, active = tmp_path / "bin", tmp_path / "sbatch.tsv", tmp_path / "active"
     stubs.mkdir()
-    calls = tmp_path / "sbatch.tsv"
+    active.write_text("")
     (stubs / "sbatch").write_text(
-        '#!/bin/bash\nfor a in "$@"; do [[ $a == --test-only ]] && exit 0; done\n'
-        f"n=$(( $(cat {tmp_path}/n 2>/dev/null || echo 1000) + 1 )); echo $n > {tmp_path}/n\n"
+        f"#!/bin/bash\nn=$(( $(cat {tmp_path}/n 2>/dev/null || echo 1000) + 1 ))\n"
+        f"echo $n > {tmp_path}/n\n"
         f"printf '%s\\t%s\\n' $n \"$*\" >> {calls}\necho $n\n"
     )
-    for tool in ("squeue", "sacct"):
-        (stubs / tool).write_text("#!/bin/bash\nexit 0\n")
+    (stubs / "squeue").write_text(f"#!/bin/bash\ncat {active}\n")
+    (stubs / "uv").write_text(f'#!/bin/bash\nshift 3\nexec {os.sys.executable} "$@"\n')
     for stub in stubs.iterdir():
         stub.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{stubs}:{os.environ['PATH']}",
-        "MIN_FREE_GB": "0",
-        "PYTHON": sys.executable,
-    }
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}
 
     def submit(*flags):
         calls.write_text("")
-        subprocess.run(
-            ["bash", "hpc/submit.sh", "--name", "runA", *flags],
+        done = subprocess.run(
+            ["bash", "hpc/submit.sh", "runA", *flags],
             cwd=project,
             env=env,
-            check=True,
             capture_output=True,
             text=True,
         )
-        rows = [line.split("\t", 1) for line in calls.read_text().splitlines()]
-        return {
-            next(a[17:] for a in call.split() if a.startswith("--job-name=")): (job, call)
-            for job, call in rows
-        }
+        queued = {}
+        for line in calls.read_text().splitlines():
+            job, call = line.split("\t", 1)
+            queued[
+                next(a.split("spill-runA-")[1] for a in call.split() if a.startswith("--job-name="))
+            ] = (job, call)
+        return done, queued
 
-    queued = submit()
-    assert "--dependency=" not in queued["prepare"][1]
+    done, queued = submit()
+    assert done.returncode == 0, done.stderr
+    revision = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=project, capture_output=True, text=True
+    ).stdout.strip()
+    assert (project / "outputs/hpc/runA/src/REVISION").read_text().strip() == revision
+    assert (project / "outputs/hpc/runA/src/traffic_spillovers/experiments.py").is_file()
     prepare = queued["prepare"][0]
-    for stage in (
-        "main",
-        "event",
-        "event-nozero",
-        "benchmark",
-        "graph-ablation",
-        "treatment",
-        "matching",
-        "synthetic-scenarios",
-    ):
-        assert f"--dependency=afterok:{prepare}" in queued[stage][1], stage
+    assert "--dependency" not in queued["prepare"][1]
+    for stage in experiments.STAGES:
+        if stage not in ("prepare", "report"):
+            assert f"--dependency=afterok:{prepare}" in queued[stage][1], stage
     assert "--array=0,1,2,3,4,5,6,7,8,9,10,11%2" in queued["graph-ablation"][1]
-    assert (
-        "--array=0,1,2,3,4,5 " in queued["matching"][1]
-        and "%" not in queued["matching"][1].split("--array=")[1].split()[0]
-    )
-    every = ":".join(
-        job for stage, (job, _) in queued.items() if stage not in ("prepare", "report")
-    )
+    assert "--array=0,1,2,3,4,5 " in queued["matching"][1]
+    every = ":".join(job for s, (job, _) in queued.items() if s not in ("prepare", "report"))
     assert f"--dependency=afterany:{every}" in queued["report"][1]
-    assert (project / "outputs" / "hpc" / "runA" / "src" / "REVISION").is_file()
-    assert (
-        project / "outputs" / "hpc" / "runA" / "src" / "traffic_spillovers" / "experiments.py"
-    ).is_file()
+    assert sum(1 for s in queued if s == "report") == 1
 
-    done = project / "outputs" / "hpc" / "runA" / "run" / ".done"
-    for marker in ("prepare-0", "main-0", "event-0", *(f"graph-ablation-{t}" for t in range(11))):
-        (done / marker).touch()
-    resumed = submit("--resume")
-    assert set(resumed) == {
+    active.write_text("spill-runA-main\n")
+    done, queued = submit("--resume")
+    assert done.returncode != 0 and "still queued or running" in done.stderr and not queued
+    active.write_text("")
+    markers = project / "outputs/hpc/runA/run"
+    for name in ("prepare-0", "main-0", "event-0", *(f"graph-ablation-{t}" for t in range(11))):
+        (markers / ".done" / name).touch()
+    (markers / ".failed" / "event-0").touch()
+    (markers / ".done" / "event-0").unlink()  # a failed arm has no .done marker
+    done, queued = submit("--resume")
+    assert done.returncode == 0, done.stderr
+    assert set(queued) == {
+        "event",
         "event-nozero",
         "benchmark",
         "graph-ablation",
@@ -509,5 +575,10 @@ def test_submission_queues_the_dependency_graph_and_resume_is_selective(tmp_path
         "synthetic-scenarios",
         "report",
     }
-    assert "--array=11%2" in resumed["graph-ablation"][1]
-    assert "--dependency=" not in resumed["benchmark"][1]  # prepare is done, so nothing to wait for
+    assert (
+        "--array=11%2" in queued["graph-ablation"][1] and "--dependency" not in queued["event"][1]
+    )
+    (project / "README.md").write_text("changed\n")
+    subprocess.run([*git, "commit", "-qam", "change"], cwd=project, check=True)
+    done, _ = submit("--resume")
+    assert done.returncode != 0 and "different revision" in done.stderr

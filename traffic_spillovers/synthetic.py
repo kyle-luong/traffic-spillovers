@@ -19,6 +19,7 @@ import pandas as pd
 import torch
 
 from traffic_spillovers.data import BIN_MINUTES
+from traffic_spillovers.events import control_finder
 from traffic_spillovers.graph import hop_rings
 
 FLOOR = 0.0
@@ -41,6 +42,9 @@ def inject(
     crash-road effect and a true, labelled zero on both outer rings.
     `placement="congested"` draws from the slowest third of candidates by
     pre-event mean, the selection pattern a matched estimator must survive.
+    Candidates are a random subsample of 50 per requested event, and an event
+    claims its whole span, so a short split yields fewer events than requested;
+    `settings` records both counts and the benchmark prints the shortfall.
     Returns the treated grid, one row per event, one truth row per observed
     affected cell, and the settings.
     """
@@ -57,7 +61,7 @@ def inject(
     rings = hop_rings(edge_index, reference.num_roads, hops)
 
     window_of, road_of = reference.usable.numpy().nonzero()
-    pool = rng.permutation(len(window_of))[: events * 50]  # only a few thousand can matter
+    pool = rng.permutation(len(window_of))[: events * 50]
     if placement == "congested":
         pre_mean = np.array(
             [
@@ -152,36 +156,21 @@ def treated_windows(reference, values, events, truth):
 
 
 def matched_controls(reference, events, truth, fitted, controls, seed):
-    """Untreated controls for every road a disruption reached, by the real-crash
-    rule: same road, same slot of the week, another week, crash-free across the
-    span, never a cell in `fitted`. They read the untreated grid, so they measure
-    the forecaster's own bias where nothing happened and the prediction does not
-    cancel. The held-out span must exceed a week or no control exists."""
-    history, horizon = reference.history, reference.horizon
-    values, clean, slot = reference.values.numpy(), reference.clean.numpy(), reference.slot.numpy()
-    n_bins = values.shape[0]
+    """Untreated controls for every road a disruption reached, by the same rule
+    as a real crash's controls (`events.control_finder`), never a fitted cell.
+    They read the untreated grid, so they measure the forecaster's own bias
+    where nothing happened and the prediction does not cancel. The held-out span
+    must exceed a week or no control exists."""
+    eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
-    same_slot = {int(s): np.flatnonzero(slot == s) for s in np.unique(slot)}
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))
     pairs = []
     wanted = truth[["event_id", "road"]].drop_duplicates()
     for event_id, road in zip(wanted["event_id"], wanted["road"], strict=True):
-        origin, road = int(origin_of[event_id]), int(road)
-        eligible = [
-            int(t)
-            for t in same_slot[int(slot[origin])]
-            if abs(t - origin) >= history + horizon
-            and t - history + 1 >= 0
-            and t + horizon < n_bins
-            and not fitted[t + 1 : t + 1 + horizon, road].any()
-            and clean[t - history + 1 : t + horizon + 1, road].all()
-            and np.isfinite(values[t + 1 : t + 1 + horizon, road]).any()
-        ]
-        if eligible:
-            for t in np.atleast_1d(
-                rng.choice(eligible, size=min(controls, len(eligible)), replace=False)
-            ):
-                pairs.append({"event_id": event_id, "road": road, "origin": int(t)})
+        candidates = eligible(int(origin_of[event_id]), int(road))
+        if len(candidates):
+            drawn = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
+            pairs += [{"event_id": event_id, "road": int(road), "origin": int(t)} for t in drawn]
     table = pd.DataFrame(pairs)
     if table.empty:
         raise ValueError(

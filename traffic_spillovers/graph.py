@@ -15,7 +15,6 @@ import networkx as nx
 import numpy as np
 import osmnx as ox
 import pandas as pd
-import pyarrow.dataset as ds
 import scipy.sparse as sp
 import torch
 from pyproj import Transformer
@@ -27,7 +26,6 @@ MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to n
 # are within 45 degrees, and 60% of five sample points lie inside a 40 m corridor.
 CORRIDOR_M = 40
 SUPPORT = 0.6
-ABLATIONS = ("real", "permuted", "none")
 GRAPH_FEATURES = ("degree", "betweenness")  # graph-derived, so an ablation leaves them stale
 
 
@@ -35,34 +33,10 @@ def _street(name):
     words = re.sub(r"[^a-z0-9 ]", " ", name.lower()).split()
     if words and words[0] in {"north", "south", "east", "west", "n", "s", "e", "w"}:
         words = words[1:]
-    if words and words[-1] in {
-        "avenue",
-        "ave",
-        "street",
-        "st",
-        "road",
-        "rd",
-        "boulevard",
-        "blvd",
-        "drive",
-        "dr",
-        "parkway",
-        "pkwy",
-        "court",
-        "ct",
-        "place",
-        "pl",
-    }:
+    suffixes = "avenue ave street st road rd boulevard blvd drive dr parkway pkwy court ct place pl"
+    if words and words[-1] in suffixes.split():
         words = words[:-1]
     return " ".join(words)
-
-
-def observed_segments(speeds_dir):
-    """Segment ids with at least one published speed anywhere in the archive, so
-    an OSM edge is never claimed by a segment with no outcome series."""
-    dataset = ds.dataset(speeds_dir, format="parquet", partitioning="hive")
-    table = dataset.to_table(columns=["segment_id"], filter=~ds.field("speed").is_null())
-    return np.unique(table.column("segment_id").to_numpy())
 
 
 def match_roads(segments_json, projected, keep):
@@ -206,21 +180,18 @@ def segment_tables(graph):
     return segments, pd.DataFrame(sorted(both), columns=["src", "dst"])
 
 
-def build_road_graph(data_dir, speeds_dir, crashes):
-    """The frozen road graph and crash matching: `segments`, `edges`, `audit`.
-
-    The street network is read from disk and never rebuilt: a fresh OSM download
-    renumbers the nodes, so nothing built on it would be comparable with Run A.
-    """
+def build_road_graph(data_dir, observed, crashes):
+    """The frozen road graph over the `observed` segments, and crash matching:
+    `segments`, `edges`, `audit`. The street network is read from disk and never
+    rebuilt: a fresh OSM download renumbers the nodes, so nothing built on it
+    would be comparable with Run A."""
     street_graph = data_dir / "chicago_road_network.graphml"
     if not street_graph.is_file():
         raise FileNotFoundError(
             f"{street_graph} is the frozen street network; copy it in rather than rebuilding it"
         )
     projected = ox.project_graph(ox.load_graphml(street_graph))
-    roads = match_roads(
-        data_dir / "chicago-traffic-segments.json", projected, observed_segments(speeds_dir)
-    )
+    roads = match_roads(data_dir / "chicago-traffic-segments.json", projected, observed)
     audit = match_crashes(crashes, projected, roads)
     segments, edges = segment_tables(segment_graph(roads))
     print(
@@ -269,11 +240,9 @@ def ablate_edges(edge_index, num_roads, mode, seed):
     """`permuted` relabels the nodes, keeping the edge count and degree sequence
     and destroying only which road is which: a model that still wins never used
     the road network. `none` drops every edge and changes the available
-    smoothing too, so it is a floor, not a clean contrast. `degree` and
-    `betweenness` are not permuted, so ablation arms run with `length_m` only.
-    Masking stays on the real graph so the arms share their samples; that leaks
-    real adjacency into `x_mask`, weakly, which is why `permuted` is not a
-    perfect null."""
+    smoothing too, so it is a floor, not a clean contrast. Masking stays on the
+    real graph so the arms share their samples; that leaks real adjacency into
+    `x_mask`, weakly, which is why `permuted` is not a perfect null."""
     if mode == "real":
         return edge_index
     if mode == "none":

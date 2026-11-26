@@ -292,27 +292,28 @@ def covariate_balance(reference, events, controls, segments, segment_ids):
 
 
 def placebo_corrected(event, control):
-    """Crash arm minus matched-control arm per horizon step. The control arm is
-    the forecaster's own bias where nothing happened and is subtracted, not
-    displayed. Both arms average within a crash first, so the interval comes from
-    the spread across crashes and `events` is the sample size."""
+    """Crash residual minus matched-control residual per horizon step, paired
+    within crash: each crash's mean residual minus the mean residual of its own
+    controls, over the crashes observed in both arms at that step. The interval
+    is the spread of those paired contrasts, so `events` is the sample size. A
+    crash whose controls are all unobserved at a step leaves that step rather
+    than being differenced against other crashes' controls."""
     rows = []
     for minutes in sorted(event.minutes.unique()):
-        per_crash = event[event.minutes == minutes].groupby("crash_record_id")["effect"].mean()
-        per_control = (
-            control[control.minutes == minutes].groupby("crash_record_id")["effect"].mean()
-        )
-        effect = per_crash.mean() - per_control.mean()
-        half = 1.96 * float(np.hypot(per_crash.sem(), per_control.sem()))
+        crash = event[event.minutes == minutes].groupby("crash_record_id")["effect"].mean()
+        matched = control[control.minutes == minutes].groupby("crash_record_id")["effect"].mean()
+        common = crash.index.intersection(matched.index)
+        contrast = crash[common] - matched[common]
+        half = 1.96 * float(contrast.sem()) if len(contrast) > 1 else float("nan")
         rows.append(
             {
                 "minutes": int(minutes),
-                "crash": round(per_crash.mean(), 3),
-                "control": round(per_control.mean(), 3),
-                "effect": round(effect, 3),
-                "low": round(effect - half, 3),
-                "high": round(effect + half, 3),
-                "events": int(len(per_crash)),
+                "crash": round(float(crash[common].mean()), 3),
+                "control": round(float(matched[common].mean()), 3),
+                "effect": round(float(contrast.mean()), 3),
+                "low": round(float(contrast.mean() - half), 3) if np.isfinite(half) else None,
+                "high": round(float(contrast.mean() + half), 3) if np.isfinite(half) else None,
+                "events": int(len(common)),
                 "n": int((event.minutes == minutes).sum()),
             }
         )

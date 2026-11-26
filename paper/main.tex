@@ -53,8 +53,11 @@ specified crash exposures. The design tests three distinct questions:
 how estimated effects vary across network distance and time; whether
 real road connectivity improves prediction and recovery of known
 effects; and whether observational neighboring-road contrasts withstand
-placebo and sensitivity checks. A completed 2024--2026 run establishes
-the data pipeline and initial baselines. Controlled graph comparisons,
+placebo and sensitivity checks. A completed run of the original
+pipeline over June 2024--May 2026 established the data pipeline and the
+baselines reported here; the revised implementation fixes the study
+window at July 1, 2024--April 1, 2026, and its results are pending.
+Controlled graph comparisons,
 expanded semi-synthetic interventions, and improved identification
 diagnostics supply the final tests. We report forecasting, known-effect
 recovery, and real-event estimates separately so that conclusions need
@@ -140,13 +143,16 @@ treatment conditioning, and falsification in the same urban study.
 \section{Data and Causal Targets}
 \subsection{Chicago Road Observations}
 Chicago provides geocoded crash reports and historical arterial speed
-estimates \cite{chicagoCrashes,chicagoSpeeds}. We use the half-open Run
-A window June 11, 2024--May 1, 2026. Its converted inputs include
-101,138,608 speed records and 207,612 reported crashes. The matched
-monitored network has 881 segments and 4,744 directed arcs for graph
-modeling. Only 57.1\% of the road-by-ten-minute grid has observed speed
-values in the primary joined data. This is a study of roads covered by
-the source, not every Chicago crash or street.
+estimates \cite{chicagoCrashes,chicagoSpeeds}. The completed baseline
+run used the half-open window June 11, 2024--May 1, 2026, the archive's
+full coverage; its converted inputs include 101,138,608 speed records
+and 207,612 reported crashes, its matched monitored network has 881
+segments and 4,744 directed arcs, and only 57.1\% of its
+road-by-ten-minute grid has observed speed values. Every number in this
+paper marked as completed comes from that run of the original pipeline.
+The revised experiment uses the whole-month window July 1, 2024--April
+1, 2026 (crashes from June 30), and its counts will differ. This is a
+study of roads covered by the source, not every Chicago crash or street.
 
 The raw speed feed also contains explicit unavailable-speed readings;
 these are distinct from absent road/time cells. We retain observation
@@ -157,8 +163,9 @@ rather than treating results as directly paired.
 
 \begin{table}[t]
 \centering
-\caption{Completed Run A data selection. Later event-study tables
-use their explicitly stated event and outcome eligibility rules.}
+\caption{Data selection in the completed baseline run (original
+pipeline, June 11, 2024--May 1, 2026). Later event-study tables use
+their explicitly stated event and outcome eligibility rules.}
 \label{tab:funnel}
 \footnotesize
 \begin{tabular}{lr}
@@ -247,8 +254,11 @@ crash residual to that of matched unexposed periods:
   -\overline r_{\mathrm{control},k,h}.
  \label{eq:residual}
 \end{equation}
-This can reduce predictable forecast bias, but matching and residual
-adjustment alone cannot remove hidden confounding.
+The contrast is paired within crash: each crash's mean residual minus the
+mean residual of its own matched control windows, averaged over the crashes
+observed in both arms at that horizon, with the interval taken over those
+paired contrasts. This can reduce predictable forecast bias, but matching
+and residual adjustment alone cannot remove hidden confounding.
 
 \subsection{Untreated Speed Forecasters}
 The current pipeline uses twelve ten-minute pre-event bins to predict
@@ -337,18 +347,20 @@ the final step is reported as censored: the observation window ends
 before the effect does.
 
 \section{Results: Completed Baseline and Final Tests}
-\subsection{Completed Run A: Model and Data Checks}
-Table~\ref{tab:forecast} reports the first completed Run A held-out
-forecast comparison. Its shared test split contains 14,754 forecast
-windows. These observations are a reproducible starting point for the
-controlled graph and treatment-aware experiments, \emph{not} a final
-ranking of counterfactual estimators.
+\subsection{Completed Baseline Run: Model and Data Checks}
+Table~\ref{tab:forecast} reports the held-out forecast comparison from
+the completed baseline run of the original pipeline. Its shared test
+split contains 14,754 forecast windows. These observations are a
+starting point for the controlled graph and treatment-aware
+experiments, \emph{not} a final ranking of counterfactual estimators,
+and they have not yet been reproduced by the revised code or window.
 
 \begin{table}[t]
 \centering
-\caption{Initial Run A held-out speed prediction, in mph. These
-numbers are complete for the original seven-model run; subsequent
-topology-controlled comparisons are reported separately.}
+\caption{Held-out speed prediction in the completed baseline run, in
+mph (original pipeline, June 2024--May 2026 window). Subsequent
+topology-controlled comparisons from the revised experiment are
+reported separately.}
 \label{tab:forecast}
 \footnotesize
 \begin{tabular}{lrr}
@@ -366,20 +378,22 @@ STGCN & 3.029 & 4.165 \\
 \end{tabular}
 \end{table}
 
-The original additive synthetic benchmark produced pooled effect MAEs
-of 3.247 mph for historical mean and 3.288 mph for STGCN, with other
-model scores recorded in the experiment logs. Those results are
-reported descriptively, subject to Eq.~\ref{eq:identity}; the final
-known-effect comparison will use the expanded interventions below.
+In the baseline run, the original additive synthetic benchmark produced
+pooled effect MAEs of 3.247 mph for historical mean and 3.288 mph for
+STGCN, with other model scores recorded in that run's logs. Those
+results are reported descriptively, subject to Eq.~\ref{eq:identity};
+the final known-effect comparison will use the expanded interventions
+below.
 
 \subsection{Crash-Road and Neighbor Contrasts}
-The initial available-case event study at 30 minutes reports
+The baseline run's available-case event study at 30 minutes reports
 matched contrasts of $-0.523$, $-0.106$, and $-0.056$ mph for the
 incident road, 1-hop roads, and 2-hop roads. At 10 minutes, the 1-hop
 contrast is $-0.098$ mph, while its corresponding placebo is
 $-0.069$ mph. These are \emph{observational contrasts}, not verified
-causal spillovers. The common cohort (10,162 events) and revised
-neighbor-specific controls form part of the final sensitivity analysis.
+causal spillovers. The common cohort (10,162 events in that run) and
+revised neighbor-specific controls form part of the final sensitivity
+analysis.
 
 \begin{figure*}[t]
 \centering
@@ -536,8 +550,8 @@ supported by explicit assumptions.
 We provide an evaluation framework for traffic crash effects that
 links a real urban road graph, matched observational comparisons,
 non-graph and graph-based prediction, and interventions with known
-ground truth. The completed Run A establishes feasibility at city
-scale; the final experiments test the contribution of actual road
+ground truth. The completed baseline run established feasibility at
+city scale; the final experiments test the contribution of actual road
 connections and explicit crash exposures while examining whether
 neighbor-road comparisons survive falsification diagnostics.
 
@@ -547,12 +561,15 @@ neighbor-road comparisons survive falsification diagnostics.
 mixed, and inconclusive results where supported.}
 
 For reproducibility, the experiments are queued by a single command that
-submits a dependency-ordered job graph; each stage records a completion marker,
-so a resubmission resumes rather than repeats. Every job stores its commit,
-working-tree diff, source archive, package lock, Slurm settings and seeds. A
-generated result index names the file supplying each manuscript table and
-figure, and marks anything unfinished as missing rather than filling it. Existing completed runs are preserved separately from each
-follow-on experiment. Code and scripted analyses automatically
+submits a dependency-ordered job graph from one committed revision, whose
+tracked source is archived once per run and executed by every job with its
+package lock. Each arm records a completion marker, so a resubmission retries
+only unfinished arms and is refused while jobs are active or from another
+revision. Every output records its effective settings, code revision and
+processed-data digests. A generated result index names the file supplying each
+manuscript table and figure and marks any stage that is partial, failed or
+missing rather than filling it. Existing completed runs are preserved separately
+from each follow-on experiment. Code and scripted analyses automatically
 construct labels, event cohorts, figures, and result tables; the
 counterfactual outcomes for real crashes remain unobserved.
 

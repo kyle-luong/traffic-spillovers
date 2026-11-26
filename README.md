@@ -17,8 +17,7 @@ Python 3.11–3.12 and [uv](https://docs.astral.sh/uv/): `uv sync --locked`.
 
 | Source | What it gives |
 | --- | --- |
-| [Traffic Tracker, segment speeds](https://data.cityofchicago.org/d/4g9f-3jbs) | speed per segment per 10 minutes, 2024-06-11 to 2026-04-30 |
-| [Traffic Tracker, historical](https://data.cityofchicago.org/d/sxs8-h27x) | the same series, 2018-02-28 to 2023-09-06 |
+| [Traffic Tracker segment speeds](https://data.cityofchicago.org/d/4g9f-3jbs) | speed per segment per 10 minutes; bulk coverage 2024-06-11 to 2026-04-30 |
 | [Traffic crashes](https://data.cityofchicago.org/d/85ca-t3if) | crash times and coordinates |
 | `data/chicago-traffic-segments.json` | segment geometry (committed) |
 | `data/chicago_road_network.graphml` | the **frozen** OSM street network; copy it in, never rebuild it |
@@ -26,10 +25,9 @@ Python 3.11–3.12 and [uv](https://docs.astral.sh/uv/): `uv sync --locked`.
 The speed series estimates arterial speeds from bus GPS, so a crash on an
 unmonitored street has no outcome: the 79% of crashes lost at segment matching
 is scope, not error. A missing interval means no estimate was published, never
-a zero. No dataset covers 2023-09-07 to 2024-06-11, so the two archives are
-separate runs. One wide request truncates silently at its row limit, so
-`prepare` fetches one month at a time and checks the converted span against the
-study window. Set `CHICAGO_DATA_APP_TOKEN` to use a portal token.
+a zero. One wide request truncates silently at its row limit, so `prepare`
+fetches one month at a time and refuses a conversion that is missing any month
+of the window. Set `CHICAGO_DATA_APP_TOKEN` to use a portal token.
 
 ## Reproduce
 
@@ -38,17 +36,19 @@ uv run python run.py prepare   --out outputs/runA               # fetch, graph, 
 uv run python run.py event     --out outputs/runA               # matched event study (RQ1)
 uv run python run.py main      --out outputs/runA --device cuda # seven forecasters (RQ2)
 uv run python run.py benchmark --out outputs/runA --device cuda # known effects (RQ3)
-uv run python run.py report    --out outputs/runA               # paper tables and the index
+uv run python run.py report    --out outputs/runA               # result index and paper tables
 ```
 
 A stage with several arms takes `--task N`; `run.py stages` lists each stage's
 shape and arm count. Every setting lives in `FROZEN` in
-`traffic_spillovers/experiments.py`, and every output carries a `summary.json`
-with the effective settings, the code revision and the data digests.
+`traffic_spillovers/experiments.py`; every output carries a `summary.json` with
+the effective settings, the code revision and the processed-table digests, and
+a `.done` marker. The report marks each stage ready, partial, failed or missing
+and never fills a gap.
 
 | Stage | Arms | Adds |
 | --- | ---: | --- |
-| `main` | 1 | seven forecasters; the residual effect estimate on real crashes |
+| `main` | 1 | seven forecasters; the paired residual effect estimate on real crashes |
 | `event`, `event-nozero` | 1 | 0/1/2-hop effects, placebo, balance, availability, duration |
 | `benchmark` | 1 | known-effect recovery, Benchmark 0 |
 | `graph-ablation` | 12 | real / no-edge / permuted topology, gcn at three seeds, stgcn at one |
@@ -56,22 +56,23 @@ with the effective settings, the code revision and the data digests.
 | `matching` | 6 | control-rule sensitivity: random ×3, 1-hop, 2-hop, target road |
 | `synthetic-scenarios` | 9 | Benchmark 1 null, 2 plateau, 3 congested placement, three seeds each |
 
-`uv run python run.py smoke --out outputs/smoke` rehearses every action on mock
-tables; `uv run pytest -q` runs the checks.
+`uv run python run.py smoke --out outputs/smoke` runs every stage's first arm on
+mock tables; `uv run pytest -q` runs the checks.
 
 ### Rivanna
 
 ```bash
-bash hpc/submit.sh --name runA            # the whole matrix
-bash hpc/submit.sh --name runA --resume   # only the arms without a .done marker
+bash hpc/submit.sh runA            # the whole matrix, from a clean commit
+bash hpc/submit.sh runA --resume   # retry the arms without a .done marker
 ```
 
-`submit.sh` reads the matrix from `run.py stages`, snapshots the source into
-`outputs/hpc/runA/src` so every job runs the submitted revision, and queues
-`prepare → every experiment stage → one report`. `job.sh` records host, Slurm
-record and exit code per task and writes a `.done` or `.failed` marker; the
-report marks each artifact ready, failed or missing. Cluster settings come from
-the environment (`ACCOUNT`, `GPU_PARTITION`, `GPU_GRES`, `GPU_CONCURRENCY`, …).
+A run is one committed revision: `submit.sh` archives the tracked source into
+`outputs/hpc/runA/src` once and every job runs from it with the submit
+directory's locked environment. A resume is refused while any job of the run is
+queued or running, or from a different revision; it skips completed arms,
+retries failed or unfinished ones, and requeues the single report. Resources
+are fixed near the top of the script; `ACCOUNT` and `GPU_GRES` come from the
+environment.
 
 ## Fixed settings
 
@@ -91,12 +92,13 @@ the environment (`ACCOUNT`, `GPU_PARTITION`, `GPU_GRES`, `GPU_CONCURRENCY`, …)
 ## Read these with every number
 
 - A crash is assumed to contaminate for 6 bins; that is not measured. Officers
-  round crash times, which puts post-crash congestion in the last input bin of
-  the crash road itself, so the measured slowdown is a lower bound.
+  round crash times, so the window is misaligned with the true onset by up to a
+  bin in either direction. That most plausibly attenuates the measured
+  slowdown, but the direction is not guaranteed and is not corrected.
 - `effect_against_placebo.csv` first. `placebo_share` is `|placebo|/|effect|`,
-  not a probability. On the March–April pilot the crash-road effect survived
-  (share 0.17–0.27) and the 1- and 2-hop rows did not (0.59–0.66) under every
-  matching rule: the spillover is inconclusive, not zero.
+  not a probability. On the March–April 2025 pilot the crash-road effect
+  survived (share 0.17–0.27) and the 1- and 2-hop rows did not (0.59–0.66)
+  under every matching rule: the spillover is inconclusive, not zero.
 - Never pick a matching rule because it shrinks the placebo. New rules are
   stated before they run and reported beside the default.
 - Forecast error and effect error are different quantities. Only `gcn`–`mlp`

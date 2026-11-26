@@ -2,7 +2,8 @@
 
 `FROZEN` is the only place a reported setting lives; an arm lists only what it
 changes. Every output directory gets a `summary.json` with the effective
-settings, the code revision and the data provenance it rests on.
+settings, the code revision and the processed-table digests it rests on, and a
+`.done` marker that the submitter and the report read.
 """
 
 import json
@@ -20,6 +21,7 @@ from traffic_spillovers.data import (
     ensure_datasets,
     file_digest,
     load_crash_dataset,
+    load_speed_dataset,
     load_tables,
     mock_tables,
     write_tables,
@@ -79,8 +81,7 @@ STAGES = {
     "event-nozero": ("event", "cpu", [{"name": "event-nozero", "drop_zero_speed": True}]),
     "benchmark": ("benchmark", "gpu", [{"name": "benchmark"}]),
     # RQ2 / Workstream B. Both error kinds from one arm on one injection, so the
-    # benchmark rather than a bare forecast. Graph-derived static features stay
-    # off: they are not permuted. One topology draw (`graph_seed`) across arms.
+    # benchmark rather than a bare forecast. One topology draw (`graph_seed`).
     "graph-ablation": (
         "benchmark",
         "gpu",
@@ -140,13 +141,21 @@ STAGES = {
         ],
     ),
     "report": ("report", "small", [{"name": "paper"}]),
-    "smoke": ("smoke", "gpu", [{"name": "smoke"}]),
 }
 
 
-def settings(stage, task):
+def settings(stage, task, **override):
+    """One arm's effective settings. An ablation arm may not carry graph-derived
+    inputs: `degree`, `betweenness` and the neighbour-mean channel are built from
+    the real graph and are not permuted, so they would describe a graph the
+    model no longer has."""
     action, _, arms = STAGES[stage]
-    return {"action": action, **FROZEN, **arms[task]}
+    cfg = {**FROZEN, **override, **arms[task]}
+    if cfg["graph_ablation"] != "real" and (
+        set(cfg["static_features"]) & set(GRAPH_FEATURES) or cfg["neighbour_hops"]
+    ):
+        raise ValueError(f"{cfg['name']}: an ablation arm must not use graph-derived inputs")
+    return action, cfg
 
 
 def set_seed(seed):
@@ -156,27 +165,23 @@ def set_seed(seed):
 
 
 def code_version():
-    """`REVISION` beside `run.py` when running from a submitted snapshot, else git."""
-    revision = Path(__file__).resolve().parent.parent / "REVISION"
+    """`REVISION`, written beside `run.py` by `hpc/submit.sh`, else the checkout."""
+    revision = Path(__file__).resolve().parents[1] / "REVISION"
     if revision.is_file():
         return revision.read_text().strip()
     try:
-        done = subprocess.run(
-            ["git", "describe", "--always", "--dirty"],
-            cwd=revision.parent,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return done.stdout.strip()
+        describe = ["git", "describe", "--always", "--dirty"]
+        return subprocess.run(
+            describe, cwd=revision.parent, capture_output=True, text=True, check=True
+        ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
 
 
-def write_summary(root, out, config, extra):
+def write_summary(root, out, cfg, extra):
     provenance = root / "provenance.json"
     record = {
-        "settings": config,
+        "settings": cfg,
         "capacity": CAPACITY,
         "code": code_version(),
         "data": json.loads(provenance.read_text()) if provenance.is_file() else None,
@@ -185,56 +190,43 @@ def write_summary(root, out, config, extra):
     (out / "summary.json").write_text(json.dumps(record, indent=2, default=str) + "\n")
 
 
-def windows(tables, config, label_exposure=False):
-    return build_windows(
-        tables,
-        config["history"],
-        config["horizon"],
-        config["exposure_hops"],
-        config["stride"],
-        config["static_features"],
-        config["drop_zero_speed"],
-        config["neighbour_hops"],
-        label_exposure,
-    )
-
-
-def model_edges(edge_index, num_roads, config):
-    """The topology the model sees. Masking and the window sample stay on the real
-    graph, so the arms share their samples."""
-    if config["graph_ablation"] != "real":
-        leaked = [c for c in config["static_features"] if c in GRAPH_FEATURES]
-        if leaked or config["neighbour_hops"]:
-            print(f"WARNING: {leaked} / neighbour_hops are graph-derived and not permuted")
-    return ablate_edges(edge_index, num_roads, config["graph_ablation"], config["graph_seed"])
-
-
-def prepared(root):
-    """One completion contract: provenance names every table and each exists."""
-    provenance = root / "provenance.json"
-    if not provenance.is_file():
+def prepared(root, cfg):
+    """The processed tables exist, match the digests provenance recorded, and
+    were built for this study's windows. An empty or altered file fails."""
+    record = root / "provenance.json"
+    if not record.is_file():
         return False
-    tables = json.loads(provenance.read_text()).get("tables", {})
-    return set(tables) == {*TABLES, "crash_audit"} and all(
-        (root / "processed" / f"{t}.parquet").is_file() for t in tables
+    provenance = json.loads(record.read_text())
+    tables = provenance.get("tables", {})
+    return (
+        provenance.get("window") == [list(cfg["speed_window"]), list(cfg["crash_window"])]
+        and set(tables) == {*TABLES, "crash_audit"}
+        and all(
+            (root / "processed" / f"{name}.parquet").is_file()
+            and file_digest(root / "processed" / f"{name}.parquet") == digest
+            for name, digest in tables.items()
+        )
     )
 
 
-def prepare(config, root, data_dir):
-    """Acquire what is missing, build the frozen road graph, join the contract
-    tables and write provenance last; a complete preparation touches neither the
-    network nor the raw data again. Then the eligibility audit."""
+def prepare(cfg, root, out, data_dir):
+    """Acquire what is missing, load the study speeds once, build the frozen road
+    graph over the roads they observe, join the contract tables and record
+    provenance last; a complete preparation touches neither the network nor the
+    raw data again. Then the eligibility audit."""
     processed = root / "processed"
-    if not prepared(root):
+    if not prepared(root, cfg):
         speeds_dir, crashes_dir = ensure_datasets(
-            config["speed_window"], config["crash_window"], data_dir
+            cfg["speed_window"], cfg["crash_window"], data_dir
         )
-        segments, edges, audit = build_road_graph(
-            data_dir, speeds_dir, load_crash_dataset(crashes_dir, config["crash_window"])
-        )
-        tables = processed_tables(speeds_dir, audit, segments, edges, config["speed_window"])
+        speeds = load_speed_dataset(speeds_dir, cfg["speed_window"])
+        observed = np.unique(speeds.loc[speeds["speed"].notna(), "segment_id"])
+        crashes = load_crash_dataset(crashes_dir, cfg["crash_window"])
+        segments, edges, audit = build_road_graph(data_dir, observed, crashes)
+        tables = processed_tables(speeds, audit, segments, edges, cfg["speed_window"])
         write_tables(tables | {"crash_audit": audit}, processed)
         provenance = {
+            "window": [list(cfg["speed_window"]), list(cfg["crash_window"])],
             "speeds": json.loads((speeds_dir / "_conversion.json").read_text()),
             "crashes": json.loads((crashes_dir / "_conversion.json").read_text()),
             "street_graph": file_digest(data_dir / "chicago_road_network.graphml"),
@@ -244,28 +236,25 @@ def prepare(config, root, data_dir):
         }
         (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
-    out = root / "run" / "audit"
-    out.mkdir(parents=True, exist_ok=True)
     tables = load_tables(processed)
-    sets, edge_index = windows(tables, config)
+    sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     events, controls, _, _ = event_datasets(
-        train, tables["crashes"], segment_ids, config["controls"], config["seed"]
+        train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"]
     )
     audit = pd.read_parquet(processed / "crash_audit.parquet")
     funnel = results.coverage_funnel(audit, train, segment_ids, edge_index, events)
     funnel.to_csv(out / "coverage_funnel.csv", index=False)
-    results.monthly_coverage(train, tables["crashes"], events, controls).to_csv(
-        out / "monthly_coverage.csv", index=False
-    )
+    monthly = results.monthly_coverage(train, tables["crashes"], events, controls)
+    monthly.to_csv(out / "monthly_coverage.csv", index=False)
     events.to_csv(out / "events.csv", index=False)
     controls.to_csv(out / "controls.csv", index=False)
     print(funnel.to_string(index=False))
     write_summary(
         root,
         out,
-        config,
+        cfg,
         {
             "roads": train.num_roads,
             "arcs": int(edge_index.size(1)),
@@ -277,33 +266,33 @@ def prepare(config, root, data_dir):
     )
 
 
-def forecast(config, root, out, device):
+def forecast(cfg, root, out, device):
     """Train the required forecasters on identical splits; with an `effect_model`,
-    its crash-minus-matched-control residual estimate on real crashes."""
+    its paired crash-minus-matched-control residual estimate on real crashes."""
     tables = load_tables(root / "processed")
-    sets, edge_index = windows(tables, config)
+    sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
-    edges = model_edges(edge_index, train.num_roads, config)
+    edges = ablate_edges(edge_index, train.num_roads, cfg["graph_ablation"], cfg["graph_seed"])
     metrics, fitted = {}, {}
-    for name in config["models"]:
-        set_seed(config["seed"])  # per model, so a subset reproduces the full list
+    for name in cfg["models"]:
+        set_seed(cfg["seed"])  # per model, so a subset reproduces the full list
         print(f"training {name}", flush=True)
         fitted[name] = fit(
-            build_model(name, train), sets, edges, config["epochs"], config["patience"], device
+            build_model(name, train), sets, edges, cfg["epochs"], cfg["patience"], device
         )
         metrics[name] = evaluate(fitted[name], sets["test"], edges, device)
         print(f"  {name:16s} test MAE {metrics[name]['mae']:6.3f}")
     results.forecast_table(metrics).to_csv(out / "results.csv", index=False)
 
     estimate = None
-    if config["effect_model"]:
+    if cfg["effect_model"]:
         segment_ids = np.sort(tables["segments"]["segment_id"].unique())
         events, controls, event_set, control_set = event_datasets(
-            train, tables["crashes"], segment_ids, config["controls"], config["seed"]
+            train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"]
         )
         keys = ["origin", "road", "crash_record_id", "segment_id"]
         arms = [
-            effects(fitted[config["effect_model"]], data_set, edges, device).merge(
+            effects(fitted[cfg["effect_model"]], data_set, edges, device).merge(
                 frame[keys].drop_duplicates(subset=["origin", "road"]),
                 on=["origin", "road"],
                 validate="m:1",
@@ -316,32 +305,32 @@ def forecast(config, root, out, device):
     write_summary(
         root,
         out,
-        config,
+        cfg,
         {
             "windows": {name: len(data) for name, data in sets.items()},
             "metrics": metrics,
-            "effect_mph": estimate.set_index("minutes").effect.to_dict()
-            if estimate is not None
-            else None,
+            "effect_mph": None
+            if estimate is None
+            else estimate.set_index("minutes").effect.to_dict(),
         },
     )
 
 
-def event(config, root, out):
+def event(cfg, root, out):
     """The matched event study and its diagnostics; no forecaster, so `held_out=False`."""
     tables = load_tables(root / "processed")
-    sets, edge_index = windows(tables, config)
+    sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     table, pairs, _, _ = event_datasets(
         train,
         tables["crashes"],
         segment_ids,
-        config["controls"],
-        config["seed"],
+        cfg["controls"],
+        cfg["seed"],
         held_out=False,
-        match_pre_event=not config["random_controls"],
-        match_hops=config["match_hops"],
+        match_pre_event=not cfg["random_controls"],
+        match_hops=cfg["match_hops"],
         edge_index=edge_index,
     )
     events = table.rename(columns={"crash_record_id": "event_id"})
@@ -350,13 +339,11 @@ def event(config, root, out):
 
     reported = causal.reported_cells(tables["crashes"], train.times, segment_ids)
     did, availability, dropped = causal.event_study(
-        train, events, controls, edge_index, config["hops"], reported, config["match_target"]
+        train, events, controls, edge_index, cfg["hops"], reported, cfg["match_target"]
     )
     available = causal.summarise(did)
     cohort = causal.fixed_cohort(did)
-    placebo = causal.pre_trends(
-        train, events, controls, edge_index, config["hops"], config["leads"]
-    )
+    placebo = causal.pre_trends(train, events, controls, edge_index, cfg["hops"], cfg["leads"])
     checked = causal.against_placebo(available, placebo)
     written = {
         "effect_by_hop": available,
@@ -382,7 +369,7 @@ def event(config, root, out):
     write_summary(
         root,
         out,
-        config,
+        cfg,
         {
             "events": int(did.event_id.nunique()),
             "cells": int(len(did)),
@@ -394,31 +381,31 @@ def event(config, root, out):
     )
 
 
-def benchmark(config, root, out, device):
+def benchmark(cfg, root, out, device):
     """Known-effect recovery. `corrected` subtracts the forecaster's bias on
     matched untreated controls -- the estimator available for a real crash; `raw`
     is the bare residual, whose error is the forecast error algebraically. Both
     are scored on the same cells. Injection stays on the real graph."""
     tables = load_tables(root / "processed")
-    conditioned = [name for name in config["models"] if name in TREATMENT]
-    sets, edge_index = windows(tables, config, label_exposure=bool(conditioned))
+    conditioned = [name for name in cfg["models"] if name in TREATMENT]
+    sets, edge_index = build_windows(tables, cfg, label_exposure=bool(conditioned))
     train, test = sets["train"], sets["test"]
-    edges = model_edges(edge_index, train.num_roads, config)
+    edges = ablate_edges(edge_index, train.num_roads, cfg["graph_ablation"], cfg["graph_seed"])
 
     values, events, truth, injected = inject(
         test,
         edge_index,
-        config["events"],
-        config["magnitude"],
-        config["hops"],
-        config["hop_decay"],
-        config["shape"],
-        config["duration"],
-        config["placement"],
-        config["seed"],
+        cfg["events"],
+        cfg["magnitude"],
+        cfg["hops"],
+        cfg["hop_decay"],
+        cfg["shape"],
+        cfg["duration"],
+        cfg["placement"],
+        cfg["seed"],
     )
     pairs, control_windows = matched_controls(
-        test, events, truth, fitted_cells(train), config["controls"], config["seed"]
+        test, events, truth, fitted_cells(train), cfg["controls"], cfg["seed"]
     )
     treated = treated_windows(test, values, events, truth)
     identity = events[["event_id", "origin"]]
@@ -426,20 +413,20 @@ def benchmark(config, root, out, device):
         treated.exposure = torch.from_numpy(exposure_labels(truth, values.shape)).long()
         factual = {name: data.factual() for name, data in sets.items()}
     print(
-        f"injected {injected['events']} of {config['events']}; "
+        f"injected {injected['events']} of {cfg['events']}; "
         f"{len(truth):,} labelled cells, {len(pairs):,} control pairs"
     )
 
     recovery, forecast_metrics = [], {}
-    for name in config["models"]:
-        set_seed(config["seed"])
+    for name in cfg["models"]:
+        set_seed(cfg["seed"])
         supervision = factual if name in TREATMENT else sets
         model = fit(
             build_model(name, supervision["train"]),
             supervision,
             edges,
-            config["epochs"],
-            config["patience"],
+            cfg["epochs"],
+            cfg["patience"],
             device,
         )
         forecast_metrics[name] = evaluate(model, test, edges, device)
@@ -479,7 +466,7 @@ def benchmark(config, root, out, device):
     write_summary(
         root,
         out,
-        config,
+        cfg,
         {
             "benchmark": injected,
             "labelled_cells": int(len(truth)),
@@ -489,65 +476,35 @@ def benchmark(config, root, out, device):
     )
 
 
+def run(stage, task, root, data_dir, device, **override):
+    """One arm, then its `.done` marker. A failed arm never reaches the marker."""
+    action, cfg = settings(stage, task, **override)
+    set_seed(cfg["seed"])
+    out = root / "run" / cfg["name"]
+    out.mkdir(parents=True, exist_ok=True)
+    if action == "prepare":
+        prepare(cfg, root, out, data_dir)
+    elif action == "forecast":
+        forecast(cfg, root, out, device)
+    elif action == "event":
+        event(cfg, root, out)
+    elif action == "benchmark":
+        benchmark(cfg, root, out, device)
+    else:
+        print(results.collect(root / "run", out, STAGES).to_string(index=False))
+    (root / "run" / ".done").mkdir(exist_ok=True)
+    (root / "run" / ".done" / f"{stage}-{task}").touch()
+    (root / "run" / ".failed" / f"{stage}-{task}").unlink(missing_ok=True)
+    print(f"wrote {out}")
+
+
 def smoke(root, device):
-    """Every action once on mock tables at one epoch, then the report."""
+    """Every stage's first arm on mock tables at one epoch, then the report, which
+    then shows each multi-arm stage as partial. Rehearses the matrix itself."""
     if device == "cuda":
         assert torch.cuda.is_available(), "CUDA unavailable; refusing a CPU fallback"
     write_tables(mock_tables(rows=3, cols=3, days=90, crashes=60, seed=42), root / "processed")
-    quick = {
-        **FROZEN,
-        "static_features": ("length_m", "degree"),
-        "epochs": 1,
-        "patience": 1,
-        "events": 8,
-    }
-    rehearsal = (
-        ("forecast", "main", {}),
-        ("event", "event", {}),
-        ("benchmark", "benchmark", {"models": ("mlp", "gcn")}),
-        (
-            "benchmark",
-            "graph-ablation/gcn-permuted-seed42",
-            {"models": ("gcn",), "graph_ablation": "permuted", "static_features": ("length_m",)},
-        ),
-        (
-            "benchmark",
-            "treatment/seed42",
-            {"models": ("treatment_mlp", "treatment_gcn", "gcn"), "neighbour_hops": 1},
-        ),
-        ("event", "matching/matched-target", {"match_target": True}),
-    )
-    for action, name, override in rehearsal:
-        out = root / "run" / name
-        out.mkdir(parents=True, exist_ok=True)
-        print(f"\n=== smoke {name} ===", flush=True)
-        config = {**quick, **override}
-        if action == "forecast":
-            forecast(config, root, out, device)
-        elif action == "event":
-            event(config, root, out)
-        else:
-            benchmark(config, root, out, device)
-    print(results.collect(root / "run", root / "run" / "paper").to_string(index=False))
-
-
-def run(stage, task, root, data_dir, device):
-    config = settings(stage, task)
-    action = config.pop("action")
-    set_seed(config["seed"])
-    out = root / "run" / config["name"]
-    if action == "prepare":
-        prepare(config, root, data_dir)
-    elif action == "smoke":
-        smoke(root, device)
-    elif action == "report":
-        print(results.collect(root / "run", out).to_string(index=False))
-    else:
-        out.mkdir(parents=True, exist_ok=True)
-        if action == "forecast":
-            forecast(config, root, out, device)
-        elif action == "event":
-            event(config, root, out)
-        else:
-            benchmark(config, root, out, device)
-    print(f"wrote {root if action in ('prepare', 'smoke') else out}")
+    for stage in STAGES:
+        if stage != "prepare":
+            print(f"\n=== smoke {stage} ===", flush=True)
+            run(stage, 0, root, None, device, epochs=1, patience=1, events=8)

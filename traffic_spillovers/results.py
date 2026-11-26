@@ -1,7 +1,8 @@
 """Coverage tables, the two paper figures, and the result index.
 
-Nothing here computes an effect. A stage that has not run is indexed as missing
-or failed, never filled in: the paper reads numbers from saved outputs only.
+Nothing here computes an effect. A stage counts as ready only when every arm
+the matrix expects finished; otherwise it is partial, failed or missing, and
+the paper reads numbers from saved outputs only.
 """
 
 import json
@@ -23,37 +24,59 @@ COLOURS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")
 MARKERS = ("o", "s", "^", "D", "v")
 TOPOLOGIES = ("real", "none", "permuted")  # real first: the reference arm
 
-#: manuscript label, description, file a stage writes.
+#: manuscript label, description, and the file a single-arm stage writes.
 ARTIFACTS = (
-    ("tab:funnel", "crash-to-road selection funnel", "audit/coverage_funnel.csv"),
-    ("tab:funnel", "monthly coverage and control supply", "audit/monthly_coverage.csv"),
-    ("tab:forecast", "seven-model held-out forecast error", "main/results.csv"),
+    ("tab:funnel", "crash-to-road selection funnel", "prepare", "audit/coverage_funnel.csv"),
+    ("tab:funnel", "monthly coverage and control supply", "prepare", "audit/monthly_coverage.csv"),
+    ("tab:forecast", "seven-model held-out forecast error", "main", "main/results.csv"),
     (
         "tab:diagnostics",
-        "matched-residual effect on real crashes (eq:residual)",
+        "matched-residual effect on real crashes",
+        "main",
         "main/effect_estimate.csv",
     ),
-    ("fig:eventcurves", "0/1/2-hop effects, available case", "event/effect_by_hop.csv"),
-    ("fig:eventcurves", "fixed-event cohort", "event/effect_fixed_cohort.csv"),
-    ("tab:diagnostics", "effect beside the pre-trend placebo", "event/effect_against_placebo.csv"),
-    ("tab:diagnostics", "pre-event covariate balance", "event/covariate_balance.csv"),
-    ("tab:diagnostics", "speed availability by arm, hop and step", "event/availability.csv"),
-    ("tab:diagnostics", "cells dropped for want of a control", "event/attrition.csv"),
-    ("tab:diagnostics", "how long each ring stays negative", "event/effect_duration.csv"),
+    ("fig:eventcurves", "0/1/2-hop effects, available case", "event", "event/effect_by_hop.csv"),
+    ("fig:eventcurves", "fixed-event cohort", "event", "event/effect_fixed_cohort.csv"),
+    (
+        "tab:diagnostics",
+        "effect beside the pre-trend placebo",
+        "event",
+        "event/effect_against_placebo.csv",
+    ),
+    ("tab:diagnostics", "pre-event covariate balance", "event", "event/covariate_balance.csv"),
+    (
+        "tab:diagnostics",
+        "speed availability by arm, hop and step",
+        "event",
+        "event/availability.csv",
+    ),
+    ("tab:diagnostics", "cells dropped for want of a control", "event", "event/attrition.csv"),
+    ("tab:diagnostics", "how long each ring stays negative", "event", "event/effect_duration.csv"),
     (
         "tab:diagnostics",
         "effect excluding overlapping crashes",
+        "event",
         "event/effect_excluding_overlaps.csv",
     ),
-    ("tab:diagnostics", "zero-speed sensitivity, event study", "event-nozero/effect_by_hop.csv"),
-    ("tab:synthetic", "known-effect recovery, Benchmark 0", "benchmark/effect_recovery.csv"),
+    (
+        "tab:diagnostics",
+        "zero-speed sensitivity, event study",
+        "event-nozero",
+        "event-nozero/effect_by_hop.csv",
+    ),
+    (
+        "tab:synthetic",
+        "known-effect recovery, Benchmark 0",
+        "benchmark",
+        "benchmark/effect_recovery.csv",
+    ),
 )
-#: manuscript label, description, output name, stage whose arms are stacked into it.
+#: manuscript label, description, and the multi-arm stage stacked into one table.
 STACKED = (
-    ("tab:causalmodels", "real/self-only/rewired arms", "graph_ablation.csv", "graph-ablation"),
-    ("tab:causalmodels", "exposure-conditioned arms", "treatment.csv", "treatment"),
-    ("fig:eventcurves", "matching-rule sensitivity", "matching.csv", "matching"),
-    ("tab:synthetic", "Benchmarks 1-3 by hop and step", "scenarios.csv", "synthetic-scenarios"),
+    ("tab:causalmodels", "real/self-only/rewired arms", "graph-ablation"),
+    ("tab:causalmodels", "exposure-conditioned arms", "treatment"),
+    ("fig:eventcurves", "matching-rule sensitivity", "matching"),
+    ("tab:synthetic", "Benchmarks 1-3 by hop and step", "synthetic-scenarios"),
 )
 
 
@@ -228,7 +251,7 @@ def ablation_figure(table, path):
     ):
         shown = table.dropna(subset=[column])
         for marker, (model, group) in zip(MARKERS, shown.groupby("model"), strict=False):
-            spread = group.groupby("topology")[column].agg(["mean", "std", "size"])
+            spread = group.groupby("graph_ablation")[column].agg(["mean", "std", "size"])
             spread = spread.reindex([t for t in TOPOLOGIES if t in spread.index])
             axis.errorbar(
                 range(len(spread)),
@@ -245,108 +268,113 @@ def ablation_figure(table, path):
     return _save(figure, path)
 
 
-def stack(run, stage):
-    """One table across a stage's arms: pooled recovery (or the placebo check for
-    the matching arms) joined to forecast error where it exists, with each arm's
-    settings carried as columns."""
+def stack(run, stage, arms):
+    """One table across a stage's finished arms: the placebo check for the
+    matching arms, otherwise pooled recovery joined to forecast error, with each
+    arm's distinguishing settings carried as columns."""
     rows = []
-    for summary in sorted(Path(run).glob(f"{stage}/*/summary.json")):
-        settings = json.loads(summary.read_text())["settings"]
-        arm = summary.parent
+    for arm in arms:
+        folder = run / arm
+        settings = json.loads((folder / "summary.json").read_text())["settings"]
         carried = {
             k: settings[k]
-            for k in (
-                "seed",
-                "graph_ablation",
-                "hop_decay",
-                "shape",
-                "placement",
-                "random_controls",
-                "match_hops",
-                "match_target",
-            )
+            for k in ("seed", "graph_ablation", "hop_decay", "shape", "placement",
+                      "random_controls", "match_hops", "match_target")
             if k in settings
-        }
-        if (arm / "effect_against_placebo.csv").is_file():
+        }  # fmt: skip
+        if stage == "matching":
             rows.append(
-                pd.read_csv(arm / "effect_against_placebo.csv").assign(**carried, arm=arm.name)
+                pd.read_csv(folder / "effect_against_placebo.csv").assign(**carried, arm=arm)
             )
             continue
-        recovery = pd.read_csv(arm / "effect_recovery.csv")
-        forecast = pd.read_csv(arm / "forecast.csv").set_index("model")["mae"]
+        recovery = pd.read_csv(folder / "effect_recovery.csv")
+        forecast = pd.read_csv(folder / "forecast.csv").set_index("model")["mae"]
         pooled = recovery[
             (recovery.group == "pooled") & recovery.estimator.isin(["corrected", "exposure-head"])
         ]
-        rows.append(pooled.assign(forecast_mae=pooled.model.map(forecast), **carried, arm=arm.name))
-    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+        rows.append(pooled.assign(forecast_mae=pooled.model.map(forecast), **carried, arm=arm))
+    return pd.concat(rows, ignore_index=True)
 
 
-def collect(run, out):
-    """Copy the paper's tables into `out` and index them by manuscript label as
-    ready, failed (the stage ran and exited nonzero) or missing. `out` is cleared
-    first, so nothing stale survives an earlier report."""
+def collect(run, out, stages):
+    """The result index and the stacked paper tables, built beside `out` and
+    swapped in only when complete, so a failed rebuild leaves the last report.
+
+    `stages` is the experiment matrix. A stage is `ready` when every arm has a
+    `.done` marker and no `.failed` marker, `partial` when some have, `failed`
+    when any failed, else `missing`; an arm with a `.failed` marker is excluded
+    even if stale output from an earlier attempt still exists. Every finished
+    arm must also report the same code revision and processed-table digests, or
+    the whole index is marked `incompatible`.
+    """
     run, out = Path(run), Path(out)
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
-    failed = {p.name.rsplit("-", 1)[0] for p in (run / ".failed").glob("*")}
-    done = sorted(p.name for p in (run / ".done").glob("*"))
-
-    def status(stage, present):
-        return "ready" if present else ("failed" if stage in failed else "missing")
-
-    index = []
-    for label, description, relative in ARTIFACTS:
-        source = run / relative
-        stage = {"audit": "prepare"}.get(relative.split("/")[0], relative.split("/")[0])
-        present = source.is_file() and source.stat().st_size > 0
-        rows, digest = 0, ""
-        if present:
-            frame = pd.read_csv(source)
-            rows = len(frame)
-            frame.to_csv(out / relative.replace("/", "__"), index=False)
-            digest = file_digest(source)
-        index.append(
-            {
-                "manuscript": label,
-                "description": description,
-                "source": str(source),
-                "status": status(stage, present),
-                "rows": rows,
-                "sha256": digest,
-            }
-        )
-    for label, description, name, stage in STACKED:
-        frame = stack(run, stage)
-        if len(frame):
-            frame.to_csv(out / name, index=False)
-            if stage == "graph-ablation":
-                ablation_figure(
-                    frame.rename(columns={"graph_ablation": "topology"}), out / "fig_ablation.png"
+    done = {p.name for p in (run / ".done").glob("*")}
+    failed = {p.name for p in (run / ".failed").glob("*")}
+    finished = {}  # stage -> arm directories that completed and did not later fail
+    status = {}
+    for stage, (_, _, arms) in stages.items():
+        markers = {f"{stage}-{t}": arm["name"] for t, arm in enumerate(arms)}
+        good = {m: name for m, name in markers.items() if m in done and m not in failed}
+        finished[stage] = sorted(good.values())
+        if set(markers) & failed:
+            status[stage] = "failed"
+        elif len(good) == len(markers):
+            status[stage] = "ready"
+        else:
+            status[stage] = "partial" if good else "missing"
+    provenance = set()
+    for names in finished.values():
+        for name in names:
+            summary = run / name / "summary.json"
+            if summary.is_file():
+                record = json.loads(summary.read_text())
+                provenance.add(
+                    (record["code"], json.dumps((record.get("data") or {}).get("tables")))
                 )
+    if len(provenance) > 1:
+        status = dict.fromkeys(status, "incompatible")
+
+    building = out.with_name(out.name + ".building")
+    shutil.rmtree(building, ignore_errors=True)
+    building.mkdir(parents=True)
+    index = []
+    for label, description, stage, relative in ARTIFACTS:
+        source = run / relative
+        present = status.get(stage) == "ready" and source.is_file()
         index.append(
-            {
-                "manuscript": label,
-                "description": description,
-                "source": str(out / name),
-                "status": status(stage, len(frame) > 0),
-                "rows": len(frame),
-                "sha256": "",
-            }
-        )
+            {"manuscript": label, "description": description, "stage": stage,
+             "status": status.get(stage, "missing"), "source": str(source),
+             "rows": len(pd.read_csv(source)) if present else 0,
+             "sha256": file_digest(source) if present else ""}
+        )  # fmt: skip
+    for label, description, stage in STACKED:
+        frame = stack(run, stage, finished[stage]) if finished[stage] else pd.DataFrame()
+        target = building / f"{stage.replace('-', '_')}.csv"
+        if len(frame):
+            frame.to_csv(target, index=False)
+            if stage == "graph-ablation":
+                ablation_figure(frame, building / "fig_ablation.png")
+        index.append(
+            {"manuscript": label, "description": description, "stage": stage,
+             "status": status[stage], "source": str(out / target.name), "rows": len(frame),
+             "sha256": file_digest(target) if len(frame) else ""}
+        )  # fmt: skip
     table = pd.DataFrame(index)
-    table.to_csv(out / "result_index.csv", index=False)
-    (out / "manifest.json").write_text(
+    table.to_csv(building / "result_index.csv", index=False)
+    (building / "manifest.json").write_text(
         json.dumps(
             {
                 "generated_utc": pd.Timestamp.now("UTC").isoformat(),
                 "run": str(run),
-                "completed_stages": done,
-                "failed_stages": sorted(failed),
-                "ready": int((table.status == "ready").sum()),
-                "not_ready": sorted(table.loc[table.status != "ready", "source"]),
+                "stage_status": status,
+                "finished_arms": {s: len(a) for s, a in finished.items()},
+                "expected_arms": {s: len(arms) for s, (_, _, arms) in stages.items()},
+                "provenance": sorted(provenance),
             },
             indent=2,
         )
         + "\n"
     )
+    shutil.rmtree(out, ignore_errors=True)
+    building.rename(out)
     return table

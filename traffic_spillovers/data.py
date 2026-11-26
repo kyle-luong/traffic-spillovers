@@ -20,15 +20,11 @@ BIN_MINUTES = 10
 LOCAL_TZ = "America/Chicago"  # the portal publishes naive local timestamps
 
 PORTAL = "https://data.cityofchicago.org/resource"
-# Verified bulk spans of the two segment-speed archives (checked 2026-11-22), not
-# their metadata extremes: each carries one stray 1047-row snapshot nine months
-# outside its real coverage. The gap between them is covered by nothing.
-SPEED_ARCHIVES = (
-    ("sxs8-h27x", date(2018, 2, 28), date(2023, 9, 7)),
-    ("4g9f-3jbs", date(2024, 6, 11), date(2026, 5, 1)),
-)
+SPEEDS = "4g9f-3jbs"
+# The archive's verified bulk coverage (checked 2026-11-22), not its metadata
+# extremes, which a stray snapshot pushes nine months wider than the data.
+ARCHIVE = (date(2024, 6, 11), date(2026, 5, 1))
 CRASHES = "85ca-t3if"
-SEGMENTS = "n4j6-wkkf"
 CRASH_COLUMNS = (
     "crash_record_id,crash_date,crash_type,damage,street_no,"
     "street_direction,street_name,latitude,longitude"
@@ -42,49 +38,54 @@ TABLES = {
 
 
 def _get(url, destination):
-    headers = {"Accept-Encoding": "gzip, deflate"}
-    if os.environ.get("CHICAGO_DATA_APP_TOKEN"):
-        headers["X-App-Token"] = os.environ["CHICAGO_DATA_APP_TOKEN"]
+    token = os.environ.get("CHICAGO_DATA_APP_TOKEN")
+    request = urllib.request.Request(url, headers={"X-App-Token": token} if token else {})
     part = destination.with_suffix(destination.suffix + ".part")
-    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request) as response, part.open("wb") as out:
         shutil.copyfileobj(response, out)
     part.replace(destination)
 
 
-def _soda(dataset, select, where, limit=10_000_000):
-    query = {"$limit": limit, "$select": select, "$where": where}
+def _soda(dataset, select, where):
+    query = {"$limit": 10_000_000, "$select": select, "$where": where}
     return f"{PORTAL}/{dataset}.csv?" + urllib.parse.urlencode(query)
 
 
+def months(start, end):
+    """`(first, following)` month bounds covering `[start, end)`."""
+    cursor, stop, spans = date.fromisoformat(start), date.fromisoformat(end), []
+    while cursor < stop:
+        following = min((cursor.replace(day=28) + timedelta(days=4)).replace(day=1), stop)
+        spans.append((cursor, following))
+        cursor = following
+    return spans
+
+
 def fetch_speeds(start, end, data_dir):
-    """One request per month, resumable. A single wide request truncates
-    silently at its row limit; calendar 2025 alone holds 53.6M rows."""
-    low, high = date.fromisoformat(start), date.fromisoformat(end)
+    """One request per month, resumable: a single wide request truncates silently
+    at its row limit, and calendar 2025 alone holds 53.6M rows."""
+    if date.fromisoformat(start) < ARCHIVE[0] or date.fromisoformat(end) > ARCHIVE[1]:
+        raise ValueError(f"[{start}, {end}) lies outside the archive's coverage {ARCHIVE}")
     chunks = data_dir / "speed-chunks"
     chunks.mkdir(parents=True, exist_ok=True)
     written = []
-    for dataset, era_low, era_high in SPEED_ARCHIVES:
-        cursor = max(low, era_low)
-        while cursor < min(high, era_high):
-            following = min((cursor.replace(day=28) + timedelta(days=4)).replace(day=1), high)
-            chunk = chunks / f"speeds_{cursor}.csv"
-            if not chunk.is_file() or chunk.stat().st_size == 0:
-                print(f"get  {cursor} -> {following}  {dataset}", flush=True)
-                where = f"time >= '{cursor}T00:00:00' AND time < '{following}T00:00:00'"
-                _get(_soda(dataset, "time,segment_id,speed", where), chunk)
-            written.append(chunk)
-            cursor = following
-    if not written:
-        raise SystemExit(f"no published segment speeds between {start} and {end}")
+    for first, following in months(start, end):
+        chunk = chunks / f"speeds_{first}.csv"
+        if not chunk.is_file() or chunk.stat().st_size == 0:
+            print(f"get  {first} -> {following}", flush=True)
+            where = f"time >= '{first}T00:00:00' AND time < '{following}T00:00:00'"
+            _get(_soda(SPEEDS, "time,segment_id,speed", where), chunk)
+        written.append(chunk)
     return written
 
 
 def fetch_crashes(start, end, data_dir):
-    path = data_dir / "chicago-crashes.csv"
+    path = (
+        data_dir / f"chicago-crashes_{start}_{end}.csv"
+    )  # named by window, never reused across one
     if not path.is_file():
         where = f"crash_date >= '{start}T00:00:00' AND crash_date < '{end}T00:00:00'"
-        _get(_soda(CRASHES, CRASH_COLUMNS, where, limit=50_000_000), path)
+        _get(_soda(CRASHES, CRASH_COLUMNS, where), path)
     return [path]
 
 
@@ -98,12 +99,13 @@ def _timestamps(values):
     return parsed.astype("datetime64[us]")
 
 
-def csv_to_parquet(sources, destination, kind):
-    """Stream portal CSVs into `date=` partitions. Negative and nonnumeric speeds
-    become null: Chicago's `-1` means no estimate was published, not a stopped
-    road. The replacement is staged so a failure leaves an existing dataset intact."""
+def csv_to_parquet(sources, destination, kind, window):
+    """Stream portal CSVs into `date=` partitions, recording the window and the
+    rows each source contributed. Negative and nonnumeric speeds become null:
+    Chicago's `-1` means no estimate was published, not a stopped road. The
+    replacement is staged so a failure leaves an existing dataset intact."""
     time_column = "time" if kind == "speeds" else "crash_date"
-    rows, first, last = 0, None, None
+    rows = dict.fromkeys((s.name for s in sources), 0)
     options = ds.ParquetFileFormat().make_write_options(compression="zstd")
     partitioning = ds.partitioning(pa.schema([("date", pa.date32())]), flavor="hive")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -146,18 +148,11 @@ def csv_to_parquet(sources, destination, kind):
                         max_rows_per_file=250_000,
                         max_rows_per_group=64_000,
                     )
-                    rows += len(frame)
-                    low, high = frame.timestamp.min(), frame.timestamp.max()
-                    first = low if first is None else min(first, low)
-                    last = high if last is None else max(last, high)
-        if not rows:
-            raise ValueError(f"no {kind} records in {[str(s) for s in sources]}")
+                    rows[source.name] += len(frame)
         manifest = {
             "kind": kind,
-            "sources": [str(s) for s in sources],
-            "rows": rows,
-            "first_timestamp": first.isoformat(),
-            "last_timestamp": last.isoformat(),
+            "window": list(window),
+            "rows_by_source": rows,
             "parquet_files": len(list(staged.rglob("*.parquet"))),
         }
         (staged / "_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -168,37 +163,33 @@ def csv_to_parquet(sources, destination, kind):
 
 
 def dataset_manifest(path, kind, window):
-    """The conversion manifest, checked against disk and against the window.
-
-    A file count that disagrees with the manifest is a half-copied conversion.
-    A span that stops short of the window is the silent truncation the portal
-    produces when one request exceeds its row limit; a row count cannot show it,
-    so the first and last day are checked against the study window.
-    """
+    """The manifest, checked for the intended kind and window, every file on disk,
+    and a nonempty conversion of every source -- every month, for speeds. A row
+    count with endpoint dates would pass an extract missing an interior month."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
     manifest = json.loads(record.read_text())
     files = len(list(Path(path).rglob("*.parquet")))
-    if manifest.get("kind") != kind or files != manifest.get("parquet_files"):
-        raise ValueError(f"{path}: {files} parquet files on disk; manifest says {manifest}")
-    start, end = (pd.Timestamp(edge) for edge in window)
-    first, last = (pd.Timestamp(manifest[k]) for k in ("first_timestamp", "last_timestamp"))
-    if first.date() > start.date() or last.date() < (end - pd.Timedelta(days=1)).date():
-        raise ValueError(
-            f"{path} spans {first} to {last}, which does not cover [{start}, {end}); "
-            "the extract is truncated or was fetched for another window"
-        )
+    if (manifest.get("kind"), manifest.get("window"), manifest.get("parquet_files")) != (
+        kind,
+        list(window),
+        files,
+    ):
+        raise ValueError(f"{path}: not a complete {kind} conversion for {window}: {manifest}")
+    rows = manifest["rows_by_source"]
+    wanted = (
+        {f"speeds_{first}.csv" for first, _ in months(*window)} if kind == "speeds" else set(rows)
+    )
+    empty = sorted(wanted - {name for name, count in rows.items() if count})
+    if empty:
+        raise ValueError(f"{path}: no rows converted for {empty}")
     return manifest
 
 
 def ensure_datasets(speed_window, crash_window, data_dir):
     """The one acquisition path: fetch and convert whatever does not already
-    cover its window. Never downloads over a valid dataset."""
-    data_dir.mkdir(parents=True, exist_ok=True)
-    metadata = data_dir / "chicago-traffic-segments.json"
-    if not metadata.is_file():
-        _get(f"{PORTAL}/{SEGMENTS}.json?$limit=5000", metadata)
+    cover its window completely. Never downloads over a valid dataset."""
     speeds = data_dir / "parquet" / "chicago-speeds-history"
     crashes = data_dir / "parquet" / "chicago-crashes"
     for kind, destination, window, fetch in (
@@ -207,8 +198,8 @@ def ensure_datasets(speed_window, crash_window, data_dir):
     ):
         try:
             dataset_manifest(destination, kind, window)
-        except (OSError, ValueError):
-            csv_to_parquet(fetch(*window, data_dir), destination, kind)
+        except (OSError, ValueError, KeyError):
+            csv_to_parquet(fetch(*window, data_dir), destination, kind, window)
             dataset_manifest(destination, kind, window)
     return speeds, crashes
 
@@ -289,9 +280,9 @@ def file_digest(path):
 
 
 def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
-    """Contract tables for the smoke test and the offline tests. The roads are
-    coupled only through the injected shock, which crash-free masking then
-    removes, so no graph-versus-no-graph result may be read off this."""
+    """Contract tables for the smoke test and the offline tests: a grid of roads,
+    a diurnal series with autocorrelated noise and gaps, and crashes that shock
+    the road and its neighbours. Nothing here is evidence about Chicago."""
     rng = np.random.default_rng(seed)
     ids = np.arange(rows * cols, dtype="int64") + 1
     node = ids.reshape(rows, cols)

@@ -30,14 +30,6 @@ CAPACITY = dict(
 )
 
 
-def resolve_device(choice):
-    if choice != "auto":
-        return torch.device(choice)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-
-
 def on_device(batch, device):
     return {k: v.to(device) if k != "origin" else v for k, v in batch.items()}
 
@@ -201,7 +193,7 @@ def fit(model, sets, edge_index, epochs, patience, device):
     """AdamW on masked L1, early stopping on validation MAE, best weights restored."""
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"])
-    where = resolve_device(device)
+    where = torch.device(device)
     model.to(where)
     edge_index = edge_index.to(where)
     loader = DataLoader(sets["train"], batch_size=BATCH, shuffle=True)
@@ -227,7 +219,7 @@ def fit(model, sets, edge_index, epochs, patience, device):
 
 
 def _loop(model, data, edge_index, device):
-    where = resolve_device(device) if isinstance(model, nn.Module) else torch.device("cpu")
+    where = torch.device(device if isinstance(model, nn.Module) else "cpu")
     if isinstance(model, nn.Module):
         model.eval().to(where)
     edge_index = edge_index.to(where)
@@ -238,7 +230,7 @@ def _loop(model, data, edge_index, device):
 @torch.no_grad()
 def evaluate(model, data, edge_index, device):
     """Forecast MAE and RMSE in mph over observed crash-free targets, overall and
-    per horizon step. Sums accumulate in float64 on the CPU (MPS has no float64)."""
+    per horizon step. Sums accumulate in float64 on the CPU."""
     absolute, square, count = (torch.zeros(data.horizon, dtype=torch.float64) for _ in range(3))
     for batch, edges in _loop(model, data, edge_index, device):
         error = (
