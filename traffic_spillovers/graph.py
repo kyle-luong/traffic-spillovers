@@ -1,9 +1,12 @@
 """The road graph: segment identity, crash matching, hops, topology ablation."""
 
+import gzip
+import hashlib
 import json
 import re
 from collections import defaultdict
 from itertools import combinations
+from pathlib import Path
 
 import geopandas as gpd
 import networkx as nx
@@ -16,6 +19,7 @@ from pyproj import Transformer
 from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
+DATA = Path(__file__).resolve().parents[1] / "data"  # the committed frozen inputs
 MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to none
 # An OSM edge belongs to a segment when they share a street name, their headings
 # are within 45 degrees, and 60% of five sample points lie inside a 40 m corridor.
@@ -35,7 +39,6 @@ def _street(name):
 
 
 def match_roads(segments_json, projected, keep):
-    """Which traffic segment each OSM driving edge belongs to."""
     metadata = pd.DataFrame(json.loads(segments_json.read_text()))
     metadata["segment_id"] = metadata.segmentid.astype(int)
     metadata = metadata.loc[metadata.segment_id.isin(keep)].copy()
@@ -97,8 +100,8 @@ def match_roads(segments_json, projected, keep):
 
 
 def match_crashes(crashes, projected, roads):
-    """Each crash's segment, or why it has none. Matching runs on the full street
-    network, so an unmonitored street's crash is never snapped to a monitored one."""
+    """Each crash's segment or why it has none; nearest edge on the full network, so a
+    crash on an unmonitored street is never snapped to a monitored one."""
     audit = crashes.reset_index(drop=True).rename(columns={"timestamp": "crash_time"})
     latitude = pd.to_numeric(audit.latitude, errors="coerce")
     longitude = pd.to_numeric(audit.longitude, errors="coerce")
@@ -135,8 +138,7 @@ def match_crashes(crashes, projected, roads):
 
 
 def segment_graph(roads):
-    """Segments linked when their OSM edges share a junction; a link weighs the
-    mean of the two segment lengths, the distance for betweenness."""
+    """Segments linked when their OSM edges share a junction, weighted by mean length."""
     length = defaultdict(float)
     touching = defaultdict(set)
     for row in roads.itertuples():
@@ -155,10 +157,9 @@ def segment_graph(roads):
 
 
 def segment_tables(graph):
-    """`segments` (with degree and betweenness) and both-direction `edges`.
-    Weighted betweenness depends on exact weight ties, so it moves at the 1e-2
-    level between builds that sum segment lengths in a different order."""
     nx.set_node_attributes(graph, dict(graph.degree()), "degree")
+    # Weighted betweenness depends on exact weight ties and moves at the 1e-2 level
+    # between builds that sum segment lengths in a different order.
     betweenness = nx.betweenness_centrality(graph, weight="weight", normalized=True)
     nx.set_node_attributes(graph, betweenness, "betweenness")
     segments = pd.DataFrame.from_dict(dict(graph.nodes(data=True)), orient="index")
@@ -169,21 +170,19 @@ def segment_tables(graph):
     return segments, pd.DataFrame(sorted(both), columns=["src", "dst"])
 
 
-def build_road_graph(data_dir, observed, crashes):
-    """The frozen road graph over the `observed` segments and the crash audit. The
-    street network is read, never rebuilt: a fresh download renumbers its nodes."""
-    street_graph = data_dir / "chicago_road_network.graphml"
-    if not street_graph.is_file():
-        raise FileNotFoundError(f"{street_graph} is the frozen street network; copy it in")
-    projected = ox.project_graph(ox.load_graphml(street_graph))
-    roads = match_roads(data_dir / "chicago-traffic-segments.json", projected, observed)
+def build_road_graph(observed, crashes):
+    """The committed street network (never re-downloaded: a fresh one renumbers its
+    nodes) matched to the observed segments; segments, edges, crash audit, network digest."""
+    raw = gzip.decompress((DATA / "chicago_road_network.graphml.gz").read_bytes())
+    projected = ox.project_graph(ox.load_graphml(graphml_str=raw.decode()))
+    roads = match_roads(DATA / "chicago-traffic-segments.json", projected, observed)
     audit = match_crashes(crashes, projected, roads)
     segments, edges = segment_tables(segment_graph(roads))
     print(
         f"{len(segments):,} segments, {len(edges):,} arcs; crashes "
         + ", ".join(f"{k}={v:,}" for k, v in audit.match_status.value_counts().items())
     )
-    return segments, edges, audit
+    return segments, edges, audit, hashlib.sha256(raw).hexdigest()
 
 
 def build_edge_index(edges, segment_ids):
@@ -200,8 +199,7 @@ def build_edge_index(edges, segment_ids):
 
 
 def neighbourhood(edge_index, num_roads, hops):
-    """Boolean reachability within `hops` undirected hops, self included; message
-    passing is directed but contamination over-reaches on purpose."""
+    """Reachability within `hops` undirected hops, self included (contamination over-reaches)."""
     adjacency = sp.csr_matrix(
         (np.ones(edge_index.size(1), dtype=bool), (edge_index[0].numpy(), edge_index[1].numpy())),
         shape=(num_roads, num_roads),
@@ -220,8 +218,7 @@ def hop_rings(edge_index, num_roads, hops):
 
 
 def ablate_edges(edge_index, num_roads, mode, seed):
-    """`permuted` relabels nodes (same edges and degrees, wrong roads); `none` drops
-    every edge, a floor rather than a clean contrast."""
+    """`permuted` relabels nodes (same edges, wrong roads); `none` drops every edge."""
     if mode == "real":
         return edge_index
     if mode == "none":

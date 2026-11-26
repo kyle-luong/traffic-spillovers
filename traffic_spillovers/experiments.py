@@ -1,5 +1,4 @@
-"""The frozen experiment matrix and the execution of each stage. `FROZEN` is the
-only place a reported setting lives; an arm lists only what it changes."""
+"""The study: every frozen setting, the arm matrix, and what each stage computes."""
 
 import json
 import random
@@ -8,13 +7,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 
 from traffic_spillovers import causal, results
 from traffic_spillovers.data import (
-    TABLES,
     ensure_datasets,
-    file_digest,
     load_crash_dataset,
     load_speed_dataset,
     load_tables,
@@ -44,10 +42,7 @@ from traffic_spillovers.synthetic import exposure_labels, inject, matched_contro
 
 FROZEN = {
     "speed_window": ("2024-07-01", "2026-04-01"),
-    "crash_window": (
-        "2024-06-30",
-        "2026-04-01",
-    ),  # a day earlier: a boundary crash still contaminates
+    "crash_window": ("2024-06-30", "2026-04-01"),  # a day earlier: a boundary crash contaminates
     "history": 12,
     "horizon": 6,
     "stride": 1,
@@ -85,24 +80,22 @@ SCENARIOS = {
     "B2-plateau": {"shape": "plateau", "duration": 3.0},
     "B3-congested": {"placement": "congested"},
 }
-ALL_SCENARIOS = tuple(SCENARIOS)
 
-#: stage -> (action, Slurm shape, arms). Within a seed every injection shares the
-#: same fitted models, so the forecasters, the residual estimate and Benchmarks
-#: 0-3 run as one arm per seed.
+#: stage -> (action, Slurm shape, arms); an arm lists only what it changes. One seed's
+#: fitted models serve the forecast table, the residual estimate and every injection.
 STAGES = {
     "prepare": ("prepare", "cpu", [{"name": "audit"}]),
     "forecast": (
         "forecast",
         "gpu",
         [
-            {"name": "forecast/seed42", "injections": ALL_SCENARIOS},
+            {"name": "forecast/seed42", "injections": tuple(SCENARIOS)},
             *[
                 {
                     "name": f"forecast/seed{s}",
                     "seed": s,
                     "effect_model": None,
-                    "injections": ALL_SCENARIOS[1:],
+                    "injections": tuple(SCENARIOS)[1:],
                 }
                 for s in SEEDS[1:]
             ],
@@ -129,8 +122,7 @@ STAGES = {
             for topology in ("real", "none", "permuted")
         ],
     ),
-    # RQ3: exposure-conditioned pair beside the residual method, sharing one
-    # injection and the neighbourhood summary per seed.
+    # RQ3: the exposure-conditioned pair beside the residual method, one injection per seed.
     "treatment": (
         "forecast",
         "gpu",
@@ -157,7 +149,7 @@ STAGES = {
             {"name": "matching/matched-target", "match_target": True},
         ],
     ),
-    "report": ("report", "small", [{"name": "paper"}]),
+    "report": ("report", "cpu", [{"name": "paper"}]),
 }
 
 
@@ -190,7 +182,6 @@ def code_version():
 
 
 def write_summary(root, out, cfg, extra):
-    """Effective settings, capacity, code revision and the run's data provenance."""
     record = {
         "settings": cfg,
         "capacity": CAPACITY,
@@ -201,50 +192,49 @@ def write_summary(root, out, cfg, extra):
     (out / "summary.json").write_text(json.dumps(record, indent=2, default=str) + "\n")
 
 
-def prepared(root, cfg):
-    """Processed tables exist, match provenance's digests and were built for this window."""
+def existing_tables(root, window):
+    """An earlier preparation's tables, or None; another window or a short file is refused."""
     record = root / "provenance.json"
     if not record.is_file():
-        return False
+        return None
     provenance = json.loads(record.read_text())
-    tables = provenance.get("tables", {})
-    return (
-        provenance.get("window") == [list(cfg["speed_window"]), list(cfg["crash_window"])]
-        and set(tables) == {*TABLES, "crash_audit"}
-        and all(
-            (root / "processed" / f"{name}.parquet").is_file()
-            and file_digest(root / "processed" / f"{name}.parquet") == digest
-            for name, digest in tables.items()
-        )
-    )
+    if provenance["window"] != window:
+        raise ValueError(f"{root} holds tables for {provenance['window']}, not {window}")
+    for name, rows in provenance["rows"].items():
+        found = pq.read_metadata(root / "processed" / f"{name}.parquet").num_rows
+        if found != rows:
+            raise ValueError(f"{name}.parquet has {found} rows; provenance says {rows}")
+    return {
+        name: pd.read_parquet(root / "processed" / f"{name}.parquet") for name in provenance["rows"]
+    }
 
 
 def prepare(cfg, root, out, data_dir):
-    """Acquire, build the frozen graph over the roads the study speeds observe,
-    join the contract tables, record provenance last; then the eligibility audit."""
-    processed = root / "processed"
-    if not prepared(root, cfg):
+    """Acquire, match the frozen graph to the observed roads, write the contract tables
+    and their provenance unless already prepared; then the eligibility audit."""
+    window = [list(cfg["speed_window"]), list(cfg["crash_window"])]
+    tables = existing_tables(root, window)
+    if tables is None:
         speeds_dir, crashes_dir = ensure_datasets(
             cfg["speed_window"], cfg["crash_window"], data_dir
         )
         speeds = load_speed_dataset(speeds_dir, cfg["speed_window"])
         observed = np.unique(speeds.loc[speeds["speed"].notna(), "segment_id"])
         crashes = load_crash_dataset(crashes_dir, cfg["crash_window"])
-        segments, edges, audit = build_road_graph(data_dir, observed, crashes)
+        segments, edges, audit, street_graph = build_road_graph(observed, crashes)
         tables = processed_tables(speeds, audit, segments, edges, cfg["speed_window"])
-        write_tables(tables | {"crash_audit": audit}, processed)
+        tables["crash_audit"] = audit
+        write_tables(tables, root / "processed")
         provenance = {
-            "window": [list(cfg["speed_window"]), list(cfg["crash_window"])],
+            "window": window,
             "speeds": json.loads((speeds_dir / "_conversion.json").read_text()),
             "crashes": json.loads((crashes_dir / "_conversion.json").read_text()),
-            "street_graph": file_digest(data_dir / "chicago_road_network.graphml"),
-            "tables": {
-                n: file_digest(processed / f"{n}.parquet") for n in (*tables, "crash_audit")
-            },
+            "street_graph_sha256": street_graph,
+            "rows": {name: len(table) for name, table in tables.items()},
         }
         (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
-    tables = load_tables(processed)
+    audit = tables.pop("crash_audit")
     sets, edge_index = build_windows(tables, cfg)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
@@ -252,7 +242,6 @@ def prepare(cfg, root, out, data_dir):
     events, controls = event_datasets(
         train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"], stats
     )
-    audit = pd.read_parquet(processed / "crash_audit.parquet")
     funnel = results.coverage_funnel(audit, train, segment_ids, edge_index, events)
     funnel.to_csv(out / "coverage_funnel.csv", index=False)
     monthly = results.monthly_coverage(train, tables["crashes"], events, controls)
@@ -260,19 +249,7 @@ def prepare(cfg, root, out, data_dir):
     events.to_csv(out / "events.csv", index=False)
     controls.to_csv(out / "controls.csv", index=False)
     print(funnel.to_string(index=False))
-    write_summary(
-        root,
-        out,
-        cfg,
-        {
-            "roads": train.num_roads,
-            "arcs": int(edge_index.size(1)),
-            "grid_coverage": round(float(np.isfinite(train.values.numpy()).mean()), 4),
-            "windows": {name: len(data) for name, data in sets.items()},
-            "events": len(events),
-            "control_pairs": len(controls),
-        },
-    )
+    write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
 
 
 def forecast(cfg, root, out, device):
@@ -295,7 +272,6 @@ def forecast(cfg, root, out, device):
         metrics[name] = evaluate(fitted[name], test, edges, device)
         print(f"  {name:16s} test MAE {metrics[name]['mae']:6.3f}")
     results.forecast_table(metrics).to_csv(out / "results.csv", index=False)
-    summary = {"windows": {name: len(data) for name, data in sets.items()}, "metrics": metrics}
 
     if cfg["effect_model"]:
         segment_ids = np.sort(tables["segments"]["segment_id"].unique())
@@ -315,9 +291,8 @@ def forecast(cfg, root, out, device):
         estimate = causal.placebo_corrected(*arms)
         estimate.to_csv(out / "effect_estimate.csv", index=False)
         print(estimate.to_string(index=False))
-        summary["effect_mph"] = estimate.set_index("minutes").effect.to_dict()
 
-    recovery, injected = [], {}
+    recovery = []
     trained_cells = fitted_cells(train)
     for scenario in cfg["injections"]:
         values, events, truth = inject(test, edge_index, {**cfg, **SCENARIOS[scenario]})
@@ -350,20 +325,10 @@ def forecast(cfg, root, out, device):
                     )
                 )
         truth.to_csv(out / f"truth_{scenario}.csv", index=False)
-        injected[scenario] = {
-            "events": len(events),
-            "requested": cfg["events"],
-            "cells": len(truth),
-            "control_pairs": len(pairs),
-        }
         print(f"{scenario}: {len(events)} of {cfg['events']} events, {len(truth):,} cells")
     if recovery:
-        table = pd.concat(recovery, ignore_index=True)
-        order = ["scenario", "model", "estimator", "group", "value"]
-        table[order + [c for c in table.columns if c not in order]].to_csv(
-            out / "effect_recovery.csv", index=False
-        )
-    write_summary(root, out, cfg, {**summary, "injected": injected})
+        pd.concat(recovery, ignore_index=True).to_csv(out / "effect_recovery.csv", index=False)
+    write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
 
 
 def event(cfg, root, out):
@@ -418,26 +383,13 @@ def event(cfg, root, out):
     print(available.to_string(index=False))
     print("\nAGAINST THE PLACEBO -- a share near 1 means the arms were already diverging:")
     print(checked.to_string(index=False))
-    write_summary(
-        root,
-        out,
-        cfg,
-        {
-            "events": int(did.event_id.nunique()),
-            "cells": int(len(did)),
-            "controls_per_event": round(len(controls) / len(events), 2),
-            "share_with_second_crash": round(float(did["other_crash"].mean()), 4),
-            "dropped_for_no_control_by_hop": {str(k): int(v) for k, v in dropped.items()},
-            "fixed_cohort_events": int(cohort.event_id.nunique()) if len(cohort) else 0,
-        },
-    )
+    write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
 
 
 def run(stage, task, root, data_dir, device, **override):
-    """One arm, then its `.done` marker; a failed arm never reaches the marker."""
     action, cfg = settings(stage, task, **override)
     set_seed(cfg["seed"])
-    out = root / "run" / cfg["name"]
+    out = root / cfg["name"]
     out.mkdir(parents=True, exist_ok=True)
     if action == "prepare":
         prepare(cfg, root, out, data_dir)
@@ -446,25 +398,18 @@ def run(stage, task, root, data_dir, device, **override):
     elif action == "event":
         event(cfg, root, out)
     else:
-        print(results.collect(root / "run", out, STAGES).to_string(index=False))
-    (root / "run" / ".done").mkdir(exist_ok=True)
-    (root / "run" / ".done" / f"{stage}-{task}").touch()
-    (root / "run" / ".failed" / f"{stage}-{task}").unlink(missing_ok=True)
+        print(results.collect(root, out, STAGES).to_string(index=False))
+    (root / ".done").mkdir(exist_ok=True)
+    (root / ".done" / f"{stage}-{task}").touch()  # last, so a failed arm leaves no marker
     print(f"wrote {out}")
 
 
 def smoke(root, device):
-    """Every stage's first arm on mock tables at one epoch, then the report."""
-    if device == "cuda":
-        assert torch.cuda.is_available(), "CUDA unavailable; refusing a CPU fallback"
-    processed = write_tables(
-        mock_tables(rows=3, cols=3, days=90, crashes=60, seed=42), root / "processed"
-    )
-    provenance = {
-        "window": "mock",
-        "tables": {n: file_digest(processed / f"{n}.parquet") for n in TABLES},
-    }
-    (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+    """Every stage but prepare, first arm, on mock tables at one epoch."""
+    tables = mock_tables(rows=3, cols=3, days=90, crashes=60, seed=42)
+    write_tables(tables, root / "processed")
+    provenance = {"window": "mock", "rows": {name: len(t) for name, t in tables.items()}}
+    (root / "provenance.json").write_text(json.dumps(provenance) + "\n")
     for stage in STAGES:
         if stage != "prepare":
             print(f"\n=== smoke {stage} ===", flush=True)

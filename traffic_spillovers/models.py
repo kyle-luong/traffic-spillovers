@@ -1,6 +1,5 @@
-"""Forecasters, the shared training loop, metrics and per-cell residuals. `mlp` is
-`gcn` without edges at equal shapes and `tgru` is `stgcn` without edges, so those
-pairs isolate the graph; `treatment_*` add one outcome head per exposure state."""
+"""Forecasters, training loop, metrics, per-cell residuals. `mlp`/`gcn` and `tgru`/`stgcn`
+differ only in edges, so those pairs isolate the graph."""
 
 import numpy as np
 import pandas as pd
@@ -12,7 +11,7 @@ from torch_geometric.nn import GCNConv, SAGEConv
 from traffic_spillovers.data import BIN_MINUTES
 from traffic_spillovers.events import EXPOSURES, WEEK_SLOTS
 
-# Frozen capacity and optimiser, never varied across arms; recorded in every summary.json.
+# Frozen capacity and optimiser, never varied across arms.
 HIDDEN, LAYERS, DROPOUT, LR, WEIGHT_DECAY, BATCH = 64, 2, 0.1, 1e-3, 1e-4, 64
 CAPACITY = dict(
     hidden=HIDDEN,
@@ -29,7 +28,7 @@ def on_device(batch, device):
 
 
 def masked_error(pred, y, mask):
-    """Selected, not multiplied, so a NaN at a masked-out cell cannot poison the sum."""
+    # selected, not multiplied: a NaN at a masked-out cell must not poison the sum
     return torch.where(mask, pred - y, torch.zeros((), dtype=pred.dtype))
 
 
@@ -57,8 +56,6 @@ class Persistence:
 
 
 class HistoricalMean:
-    """Mean speed per road and week slot from crash-free training targets."""
-
     def __init__(self, data):
         self.horizon, self.slot = data.horizon, data.slot
 
@@ -89,9 +86,6 @@ class _NoGraph(nn.Linear):
 
 
 class Forecaster(nn.Module):
-    """Per-road encoder over the flattened history (mask as a +1 channel), message
-    passing, horizon head."""
-
     def __init__(self, data, conv):
         super().__init__()
         self.encoder = nn.Linear(data.history * (data.num_features + 1), HIDDEN)
@@ -112,9 +106,6 @@ class Forecaster(nn.Module):
 
 
 class SpatioTemporal(nn.Module):
-    """Per-bin encoder, one GRU down the history shared by every road, message
-    passing on the final state, horizon head."""
-
     def __init__(self, data, conv):
         super().__init__()
         self.encoder = nn.Linear(data.num_features + 1, HIDDEN)
@@ -136,15 +127,14 @@ class SpatioTemporal(nn.Module):
 
 
 class TreatmentAware(Forecaster):
-    """`Forecaster`'s trunk with one head per exposure state; only the factual head
-    is supervised, so a difference between heads is a model contrast, not an effect."""
+    """One head per exposure state; only the factual head is supervised, so a difference
+    between heads is a model contrast, not an effect."""
 
     def __init__(self, data, conv):
         super().__init__(data, conv)
         self.head = nn.Linear(HIDDEN, len(EXPOSURES) * data.horizon)
 
     def outcomes(self, x, x_mask, edge_index):
-        """`[batch, exposures, horizon, roads]`."""
         h = self.trunk(x, x_mask, edge_index)
         return self.head(h).reshape(h.shape[0], h.shape[1], len(EXPOSURES), -1).permute(0, 2, 3, 1)
 
@@ -178,7 +168,6 @@ def predict(model, batch, edge_index):
 
 
 def fit(model, sets, edge_index, epochs, patience, device):
-    """AdamW on masked L1, early stopping on validation MAE, best weights restored."""
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"])
     where = torch.device(device)
@@ -217,7 +206,6 @@ def _loop(model, data, edge_index, device):
 
 @torch.no_grad()
 def evaluate(model, data, edge_index, device):
-    """MAE and RMSE in mph over observed crash-free targets, overall and per step."""
     absolute, square, count = (torch.zeros(data.horizon, dtype=torch.float64) for _ in range(3))
     for batch, edges in _loop(model, data, edge_index, device):
         error = (
@@ -254,7 +242,6 @@ def _cells(batch, mask, columns):
 
 @torch.no_grad()
 def effects(model, data, edge_index, device):
-    """Observed minus predicted speed per unmasked target, in mph."""
     frames = []
     for batch, edges in _loop(model, data, edge_index, device):
         prediction = predict(model, batch, edges).cpu()
@@ -275,7 +262,6 @@ def effects(model, data, edge_index, device):
 
 @torch.no_grad()
 def exposure_effects(model, data, edge_index, device):
-    """Factual-head minus `none`-head outcome per unmasked target, in mph."""
     frames = []
     for batch, edges in _loop(model, data, edge_index, device):
         outcomes = model.outcomes(batch["x"], batch["x_mask"], edges).cpu()

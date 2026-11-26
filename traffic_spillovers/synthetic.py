@@ -1,7 +1,5 @@
-"""Known disruptions injected into real held-out crash-free windows from `origin + 1`,
-so the inputs stay untreated; `truth` is the effect realised after the 0 mph floor.
-Differencing treated and untreated residuals returns the truth identically, so what
-is scored is the real-crash estimator: residual minus matched untreated controls."""
+"""Known disruptions injected into real held-out crash-free windows from `origin + 1`, so
+the inputs stay untreated; `truth` is the effect realised after the 0 mph floor."""
 
 import numpy as np
 import pandas as pd
@@ -15,15 +13,13 @@ FLOOR = 0.0
 
 
 def effect_profile(shape, horizon, duration):
-    """`decay` halves every `duration` bins; `plateau` holds for `duration` bins."""
     step = np.arange(horizon, dtype="float64")
     return 0.5 ** (step / duration) if shape == "decay" else (step < duration).astype("float64")
 
 
 def inject(reference, edge_index, cfg):
-    """`cfg['events']` slowdowns of `magnitude` mph on a usable road and `hop_decay **
-    hop` of it on each exclusive ring (zero rings are labelled), spans disjoint;
-    `congested` placement draws from the slowest third. Fewer events on a short split."""
+    """Slowdowns of `magnitude` mph on a usable road and `hop_decay ** hop` of it on each
+    exclusive ring (a zero ring is still labelled), spans disjoint; fewer on a short split."""
     rng = np.random.default_rng(cfg["seed"])
     untreated = reference.values.numpy()
     values = untreated.copy()
@@ -95,7 +91,6 @@ def inject(reference, edge_index, cfg):
 
 
 def exposure_labels(truth, shape):
-    """`[bins, roads]` exposure index for the injected events: ring `hop` is `hop + 1`."""
     grid = np.zeros(shape, dtype=np.int8)
     bins = truth["origin"].to_numpy() + truth["minutes"].to_numpy() // BIN_MINUTES
     grid[bins, truth["road"].to_numpy()] = truth["hop"].to_numpy() + 1
@@ -103,7 +98,6 @@ def exposure_labels(truth, shape):
 
 
 def treated_windows(reference, values, events, truth):
-    """Event windows over the treated grid, scoring every road a disruption reached."""
     usable = np.zeros((len(events), reference.num_roads), dtype=bool)
     position = {event: i for i, event in enumerate(events["event_id"])}
     usable[[position[e] for e in truth["event_id"]], truth["road"].to_numpy()] = True
@@ -113,8 +107,7 @@ def treated_windows(reference, values, events, truth):
 
 
 def matched_controls(reference, events, truth, fitted, controls, seed):
-    """Untreated controls for every road a disruption reached, by the real-crash
-    rule and never a fitted cell; one window per distinct origin."""
+    """Untreated controls by the real-crash rule, never a fitted cell; one window per origin."""
     eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))

@@ -1,9 +1,8 @@
 """Graph learning for counterfactual estimation of traffic accident spillovers.
 
-python run.py prepare|forecast|event|event-nozero|graph-ablation|treatment|matching|report
-              [--task N] [--out DIR] [--data-dir DIR] [--device cpu|cuda]
-python run.py smoke --out DIR      # every stage's first arm on mock tables
-python run.py stages               # stage, Slurm shape, arm count
+python run.py STAGE [--task N] [--out DIR] [--data-dir DIR] [--device cpu|cuda]
+python run.py smoke --out DIR    # every stage's first arm on mock tables
+python run.py stages             # stage, Slurm shape, arm count
 """
 
 import argparse
@@ -17,7 +16,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("stage", choices=[*experiments.STAGES, "smoke", "stages"])
-    parser.add_argument("--out", type=Path, default=Path("outputs/run"))
+    parser.add_argument("--out", type=Path, default=Path("outputs"))
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--task", type=int, default=0, help="array index into the stage's arms")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])

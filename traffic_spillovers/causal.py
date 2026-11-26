@@ -1,6 +1,5 @@
-"""Effect estimators and their diagnostics; hop rings are exclusive.
-did = (crash road after - its pre level) - (control after - its pre level); the
-residual estimator pairs a crash residual with the same crash's control residuals."""
+"""Effect estimators; hop rings are exclusive.
+did = (crash road after - its pre level) - (control road after - its pre level)."""
 
 import copy
 
@@ -15,7 +14,6 @@ BALANCE_FEATURES = ("length_m", "degree", "betweenness")
 
 
 def reported_cells(crashes, times, segment_ids):
-    """`[bins, roads]` where a crash was reported, with no hop spread."""
     bins, roads, on_grid = crash_index(crashes, times, segment_ids)
     cells = np.zeros((len(times), len(segment_ids)), dtype=bool)
     inside = on_grid & (bins >= 0)
@@ -24,9 +22,8 @@ def reported_cells(crashes, times, segment_ids):
 
 
 def arm_table(reference, frame, edge_index, hops, stats, reported=None, require_clean_post=False):
-    """Observed speed minus the window's own pre-event level per ring road and step,
-    for rows with a crash-free observed pre span; `require_clean_post` is the control
-    arm's rule, `other_crash` flags a second report within one hop in the post span."""
+    """Speed minus the window's own pre-event level per ring road and step, for roads with
+    a crash-free observed pre span; `other_crash` flags a second report within one hop."""
     values, clean = reference.values.numpy(), reference.clean.numpy()
     history, horizon = reference.history, reference.horizon
     rings = hop_rings(edge_index, reference.num_roads, hops)
@@ -97,8 +94,7 @@ def arm_table(reference, frame, edge_index, hops, stats, reported=None, require_
 
 
 def nearest_on_target(crash_arm, control_arm):
-    """Per (event, ring road), the one control closest on that road's own
-    pre-event level and trend; the draw matched only the crash road."""
+    """Per (event, ring road), the one control nearest on that road's own level and trend."""
     keys, stats = ["event_id", "road"], ["baseline", "trend"]
     target = crash_arm.groupby(keys, as_index=False)[stats].first()
     candidates = control_arm.groupby([*keys, "origin"], as_index=False)[stats].first()
@@ -114,9 +110,7 @@ def nearest_on_target(crash_arm, control_arm):
 def event_study(
     reference, events, controls, edge_index, hops, stats, reported=None, match_target=False
 ):
-    """Matched DiD per (event, road, step), controls averaged within the cell first.
-    Returns the cell table, the availability audit by arm, and the crash cells
-    dropped per hop for want of a surviving control."""
+    """DiD cells (controls averaged within the cell), availability by arm, drops per hop."""
     crash_arm, crash_seen = arm_table(reference, events, edge_index, hops, stats, reported)
     control_arm, control_seen = arm_table(
         reference, controls, edge_index, hops, stats, require_clean_post=True
@@ -138,8 +132,8 @@ def event_study(
 
 
 def summarise(did):
-    """By hop and step with event-clustered 95% intervals: cells are averaged
-    within an event first, so `events` is the sample size, not `n`."""
+    """By hop and step with event-clustered 95% intervals: cells are averaged within an
+    event first, so `events` is the sample size, not `n`."""
     per_event = did.groupby(["hop", "minutes", "event_id"], as_index=False)["did"].mean()
     rows = []
     for (hop, minutes), group in per_event.groupby(["hop", "minutes"]):
@@ -162,8 +156,7 @@ def summarise(did):
 
 
 def effect_duration(summary):
-    """Per hop: steps whose interval lies wholly below zero, and whether the last
-    step is still negative (censored). Read only after the placebo."""
+    """Per hop: steps whose interval lies below zero, and whether the last step still does."""
     rows = []
     for hop, group in summary.groupby("hop"):
         negative = group.loc[pd.to_numeric(group["high"], errors="coerce") < 0, "minutes"]
@@ -180,8 +173,7 @@ def effect_duration(summary):
 
 
 def against_placebo(effect, placebo):
-    """Effect beside the pre-event placebo. `placebo_share = |placebo|/|effect|` is
-    unbounded and not a probability; `inf` where the effect rounds to zero."""
+    """`placebo_share = |placebo| / |effect|`: a ratio, not a probability; inf at a zero effect."""
     merged = effect.merge(
         placebo[["hop", "minutes", "effect"]].rename(columns={"effect": "placebo"}),
         on=["hop", "minutes"],
@@ -192,8 +184,7 @@ def against_placebo(effect, placebo):
 
 
 def fixed_cohort(did):
-    """Events observed at every (hop, step), so a distance profile is read on one
-    event set; roads and controls still vary by step."""
+    """Events observed at every (hop, step), so a distance profile is read on one event set."""
     wanted = did.groupby(["hop", "minutes"]).ngroups
     seen = did.groupby("event_id")[["hop", "minutes"]].apply(
         lambda g: len(g.drop_duplicates()), include_groups=False
@@ -202,7 +193,7 @@ def fixed_cohort(did):
 
 
 def pre_trends(reference, events, controls, edge_index, hops, leads):
-    """Placebo DiD on the `leads` bins before the event, from a shortened history."""
+    """Placebo DiD on the `leads` bins before each event, from a shortened history."""
     shifted = copy.copy(reference)
     shifted.history, shifted.horizon = reference.history - leads, leads
     stats = pre_event_stats(reference.values.numpy(), shifted.history)
@@ -218,8 +209,8 @@ def pre_trends(reference, events, controls, edge_index, hops, leads):
 
 
 def covariate_balance(reference, events, controls, segments, segment_ids, stats):
-    """Arm differences on the crash road, controls averaged within event first.
-    Read `gap` in mph against the effect, not `std_diff` against 0.1."""
+    """Arm differences on the crash road, controls averaged within event first; read `gap`
+    in mph against the effect rather than `std_diff` against 0.1."""
     static = segments.set_index("segment_id").reindex(segment_ids)
     level, trend = stats
 
@@ -262,8 +253,8 @@ def covariate_balance(reference, events, controls, segments, segment_ids, stats)
 
 
 def placebo_corrected(event, control):
-    """Per step: each crash's mean residual minus the mean residual of its own
-    controls, over crashes observed in both arms; the interval is over those pairs."""
+    """Per step: each crash's mean residual minus its own controls' mean residual, over
+    crashes observed in both arms; the interval is over those pairs."""
     rows = []
     for minutes in sorted(event.minutes.unique()):
         crash = event[event.minutes == minutes].groupby("crash_record_id")["effect"].mean()
@@ -287,8 +278,7 @@ def placebo_corrected(event, control):
 
 
 def control_corrected(event, control, pairs):
-    """Per-cell residual minus the mean residual of its matched controls; a cell
-    with no surviving control is dropped, not left uncorrected."""
+    """Per-cell residual minus its matched controls' mean residual; no control, no cell."""
     bias = (
         pairs.merge(control, on=["origin", "road"])
         .groupby(["event_id", "road", "minutes"], as_index=False)["effect"]
@@ -301,8 +291,7 @@ def control_corrected(event, control, pairs):
 
 
 def effect_recovery(estimate, truth):
-    """Known-effect recovery pooled, per hop and per step; `true_mph`,
-    `estimated_mph` and `bias_mph` are event-weighted so they compose exactly."""
+    """Recovery pooled, per hop and per step; the mph columns are event-weighted so they compose."""
     joined = estimate.merge(
         truth[["event_id", "road", "minutes", "hop", "true_effect"]],
         on=["event_id", "road", "minutes"],

@@ -1,6 +1,5 @@
-"""Chicago speeds and crashes: acquisition, conversion, loading, alignment."""
+"""Chicago speeds and crashes: acquisition, Parquet conversion, loading, the grid."""
 
-import hashlib
 import json
 import os
 import shutil
@@ -17,8 +16,6 @@ import pyarrow.dataset as ds
 
 FREQ = "10min"
 BIN_MINUTES = 10
-LOCAL_TZ = "America/Chicago"  # the portal publishes naive local timestamps
-
 PORTAL = "https://data.cityofchicago.org/resource"
 SPEEDS = "4g9f-3jbs"
 ARCHIVE = (date(2024, 6, 11), date(2026, 5, 1))  # verified bulk coverage, not the metadata extremes
@@ -27,12 +24,7 @@ CRASH_COLUMNS = (
     "crash_record_id,crash_date,crash_type,damage,street_no,"
     "street_direction,street_name,latitude,longitude"
 )
-TABLES = {
-    "speeds": ("segment_id", "time", "speed"),
-    "crashes": ("crash_record_id", "crash_time", "segment_id"),
-    "segments": ("segment_id",),
-    "edges": ("src", "dst"),
-}
+TABLES = ("speeds", "crashes", "segments", "edges")
 
 
 def _get(url, destination):
@@ -50,7 +42,6 @@ def _soda(dataset, select, where):
 
 
 def months(start, end):
-    """`(first, following)` month bounds covering `[start, end)`."""
     cursor, stop, spans = date.fromisoformat(start), date.fromisoformat(end), []
     while cursor < stop:
         following = min((cursor.replace(day=28) + timedelta(days=4)).replace(day=1), stop)
@@ -60,7 +51,7 @@ def months(start, end):
 
 
 def fetch_speeds(start, end, data_dir):
-    """One resumable request per month: a wide request truncates silently at its limit."""
+    """One request per month: a wide request truncates silently at the row limit."""
     if date.fromisoformat(start) < ARCHIVE[0] or date.fromisoformat(end) > ARCHIVE[1]:
         raise ValueError(f"[{start}, {end}) lies outside the archive's coverage {ARCHIVE}")
     chunks = data_dir / "speed-chunks"
@@ -95,8 +86,7 @@ def _timestamps(values):
 
 
 def csv_to_parquet(sources, destination, kind, window):
-    """Stream portal CSVs into `date=` partitions, staged so a failure leaves an
-    existing dataset intact. Negative speeds (Chicago's `-1`, no estimate) become null."""
+    """Stream CSVs into `date=` partitions, staged so a failure leaves an existing set intact."""
     time_column = "time" if kind == "speeds" else "crash_date"
     rows = dict.fromkeys((s.name for s in sources), 0)
     options = ds.ParquetFileFormat().make_write_options(compression="zstd")
@@ -118,7 +108,9 @@ def csv_to_parquet(sources, destination, kind, window):
                     if kind == "speeds":
                         frame["segment_id"] = pd.to_numeric(frame["segment_id"]).astype("int64")
                         speed = pd.to_numeric(frame["speed"], errors="coerce")
-                        frame["speed"] = speed.where(speed >= 0).astype("float32")
+                        frame["speed"] = speed.where(speed >= 0).astype(
+                            "float32"
+                        )  # -1: no estimate
                         types |= {"segment_id": pa.int64(), "speed": pa.float32()}
                     else:
                         for column in ("latitude", "longitude"):
@@ -156,8 +148,7 @@ def csv_to_parquet(sources, destination, kind, window):
 
 
 def dataset_manifest(path, kind, window):
-    """The manifest, checked for kind, window, every file on disk and a nonempty
-    conversion of every source (every month, for speeds)."""
+    """The manifest, checked for kind, window, file count and rows from every month."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
@@ -180,7 +171,6 @@ def dataset_manifest(path, kind, window):
 
 
 def ensure_datasets(speed_window, crash_window, data_dir):
-    """Fetch and convert whatever does not already cover its window completely."""
     speeds = data_dir / "parquet" / "chicago-speeds-history"
     crashes = data_dir / "parquet" / "chicago-crashes"
     for kind, destination, window, fetch in (
@@ -196,9 +186,8 @@ def ensure_datasets(speed_window, crash_window, data_dir):
 
 
 def load_speed_dataset(path, window):
-    """The long `speeds` table over `[start, end)`, pruning whole `date` partitions first."""
     start, end = (pd.Timestamp(edge) for edge in window)
-    selection = (
+    selection = (  # whole date partitions pruned before the timestamp filter
         (ds.field("date") >= start.date().isoformat())
         & (ds.field("date") <= end.date().isoformat())
         & (ds.field("timestamp") >= start.to_pydatetime())
@@ -219,19 +208,7 @@ def load_crash_dataset(path, window):
 
 
 def load_tables(path):
-    """The four contract tables; a `-1` speed sentinel is nulled here, once."""
-    tables = {}
-    for name, columns in TABLES.items():
-        file = Path(path) / f"{name}.parquet"
-        if not file.exists():
-            raise FileNotFoundError(f"{file} not found; run `python run.py prepare` first")
-        tables[name] = pd.read_parquet(file)
-        missing = [c for c in columns if c not in tables[name].columns]
-        if missing:
-            raise ValueError(f"{file} is missing columns {missing}")
-    speed = tables["speeds"]["speed"].astype("float32")
-    tables["speeds"]["speed"] = speed.where(speed >= 0)
-    return tables
+    return {name: pd.read_parquet(Path(path) / f"{name}.parquet") for name in TABLES}
 
 
 def align_grid(speeds, segment_ids):
@@ -248,26 +225,14 @@ def align_grid(speeds, segment_ids):
     return wide.to_numpy("float32", copy=True), times
 
 
-def local_time(times):
-    """Naive input is already local; converting it would shift every clock feature."""
-    return times if times.tz is None else times.tz_convert(LOCAL_TZ)
-
-
 def write_tables(tables, out):
     out.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
         table.to_parquet(out / f"{name}.parquet", index=False)
-    return out
-
-
-def file_digest(path):
-    """Streamed sha256 prefix, so a multi-GB table is never read into memory."""
-    with Path(path).open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()[:16]
 
 
 def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
-    """Contract tables for the smoke test and the offline tests; not evidence about Chicago."""
+    """Contract tables for the smoke run and the tests; not evidence about Chicago."""
     rng = np.random.default_rng(seed)
     ids = np.arange(rows * cols, dtype="int64") + 1
     node = ids.reshape(rows, cols)
@@ -276,10 +241,9 @@ def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
     edges = pd.DataFrame(links, columns=["src", "dst"]).astype("int64")
 
     times = pd.date_range("2025-01-06", periods=days * 144, freq=FREQ)
-    local = local_time(times)
-    hour = np.asarray(local.hour) + np.asarray(local.minute) / 60
+    hour = np.asarray(times.hour) + np.asarray(times.minute) / 60
     rush = np.exp(-0.5 * ((hour - 8) / 1.4) ** 2) + np.exp(-0.5 * ((hour - 17.5) / 1.6) ** 2)
-    dip = ((np.asarray(local.day_of_week) < 5) * rush)[:, None]
+    dip = ((np.asarray(times.day_of_week) < 5) * rush)[:, None]
     values = rng.uniform(22, 34, ids.size) - rng.uniform(6, 14, ids.size) * dip
     noise = rng.normal(0, 1.2, values.shape)
     for t in range(1, len(times)):

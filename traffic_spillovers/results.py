@@ -1,4 +1,4 @@
-"""Coverage tables, the two paper figures, and the result index."""
+"""Coverage tables, the two figures, and the result index."""
 
 import json
 import shutil
@@ -8,7 +8,6 @@ import matplotlib
 import numpy as np
 import pandas as pd
 
-from traffic_spillovers.data import file_digest, local_time
 from traffic_spillovers.events import crash_index
 from traffic_spillovers.graph import neighbourhood
 
@@ -18,44 +17,35 @@ import matplotlib.pyplot as plt  # noqa: E402
 COLOURS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")
 MARKERS = ("o", "s", "^", "D", "v")
 TOPOLOGIES = ("real", "none", "permuted")
-
-#: manuscript label, description, and the file one arm writes.
+#: what the manuscript reads from single-arm stages, under the arm's directory
 ARTIFACTS = (
-    ("tab:funnel", "crash-to-road selection funnel", "audit/coverage_funnel.csv"),
-    ("tab:funnel", "monthly coverage and control supply", "audit/monthly_coverage.csv"),
-    ("tab:forecast", "seven-model held-out forecast error", "forecast/seed42/results.csv"),
-    (
-        "tab:diagnostics",
-        "paired residual effect on real crashes",
-        "forecast/seed42/effect_estimate.csv",
-    ),
-    ("fig:eventcurves", "0/1/2-hop effects, available case", "event/effect_by_hop.csv"),
-    ("fig:eventcurves", "fixed-event cohort", "event/effect_fixed_cohort.csv"),
-    ("tab:diagnostics", "effect beside the pre-trend placebo", "event/effect_against_placebo.csv"),
-    ("tab:diagnostics", "pre-event covariate balance", "event/covariate_balance.csv"),
-    ("tab:diagnostics", "speed availability by arm, hop and step", "event/availability.csv"),
-    ("tab:diagnostics", "cells dropped for want of a control", "event/attrition.csv"),
-    ("tab:diagnostics", "how long each ring stays negative", "event/effect_duration.csv"),
-    (
-        "tab:diagnostics",
-        "effect excluding overlapping crashes",
-        "event/effect_excluding_overlaps.csv",
-    ),
-    ("tab:diagnostics", "zero-speed sensitivity, event study", "event-nozero/effect_by_hop.csv"),
+    "audit/coverage_funnel.csv",
+    "audit/monthly_coverage.csv",
+    "forecast/seed42/results.csv",
+    "forecast/seed42/effect_estimate.csv",
+    "event/effect_by_hop.csv",
+    "event/effect_fixed_cohort.csv",
+    "event/effect_against_placebo.csv",
+    "event/covariate_balance.csv",
+    "event/availability.csv",
+    "event/attrition.csv",
+    "event/effect_duration.csv",
+    "event/effect_excluding_overlaps.csv",
+    "event/hop_effects.png",
+    "event-nozero/effect_by_hop.csv",
 )
-#: manuscript label, description, and the multi-arm stage stacked into one table.
-STACKED = (
-    ("tab:synthetic", "known-effect recovery, Benchmarks 0-3 by seed", "forecast"),
-    ("tab:causalmodels", "real/self-only/rewired arms", "graph-ablation"),
-    ("tab:causalmodels", "exposure-conditioned arms", "treatment"),
-    ("fig:eventcurves", "matching-rule sensitivity", "matching"),
-)
+#: multi-arm stages stacked into one table from these per-arm files
+STACKED = {
+    "forecast": ("effect_recovery.csv", "results.csv"),
+    "graph-ablation": ("effect_recovery.csv", "results.csv"),
+    "treatment": ("effect_recovery.csv", "results.csv"),
+    "matching": ("effect_against_placebo.csv",),
+}
 CARRIED = ("seed", "graph_ablation", "random_controls", "match_hops", "match_target")
 
 
 def coverage_funnel(audit, data, segment_ids, edge_index, events):
-    """Crashes surviving each filter; the two rows below the analysis sample are a
-    stricter subset within it, nested so the percentages compose."""
+    """Crashes surviving each filter; the last two rows are nested within the analysis sample."""
     matched = audit.loc[audit["match_status"] == "matched"].copy()
     matched["crash_time"] = pd.to_datetime(matched["crash_time"])
     matched["segment_id"] = matched["segment_id"].astype("int64")
@@ -103,9 +93,9 @@ def coverage_funnel(audit, data, segment_ids, edge_index, events):
 
 
 def monthly_coverage(data, crashes, events, controls):
-    """Coverage, matched crashes and control supply by local calendar month."""
+    """Coverage, matched crashes and control supply by calendar month."""
     observed = np.isfinite(data.values.numpy())
-    month = pd.PeriodIndex(local_time(data.times), freq="M")
+    month = pd.PeriodIndex(data.times, freq="M")
     table = pd.DataFrame(
         [
             {
@@ -121,9 +111,7 @@ def monthly_coverage(data, crashes, events, controls):
     supply = (
         pd.DataFrame(
             {
-                "month": pd.PeriodIndex(
-                    local_time(pd.DatetimeIndex(events["crash_time"])), freq="M"
-                ),
+                "month": pd.PeriodIndex(pd.DatetimeIndex(events["crash_time"]), freq="M"),
                 "controls": per_event.to_numpy(),
             }
         )
@@ -134,7 +122,7 @@ def monthly_coverage(data, crashes, events, controls):
     inside = stamps[(stamps >= data.times[0]) & (stamps <= data.times[-1])]
     table = table.join(supply, how="left")
     table["matched_crashes"] = (
-        pd.PeriodIndex(local_time(inside), freq="M").value_counts().reindex(table.index).fillna(0)
+        pd.PeriodIndex(inside, freq="M").value_counts().reindex(table.index).fillna(0)
     )
     table["analysis_events"] = table["analysis_events"].fillna(0)
     table["controls_per_event"] = (
@@ -166,14 +154,6 @@ def forecast_table(metrics):
     ).sort_values("mae")
 
 
-def _save(figure, path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    figure.tight_layout()
-    figure.savefig(path, dpi=200)
-    plt.close(figure)
-    return path
-
-
 def hop_effect_figure(summary, path):
     figure, axis = plt.subplots(figsize=(7, 4))
     axis.axhline(0, color="#b9b8b2", linewidth=1)
@@ -200,12 +180,13 @@ def hop_effect_figure(summary, path):
     axis.set_xlabel("minutes after the crash (bin end)")
     axis.set_ylabel("speed change vs matched control (mph)")
     axis.legend(frameon=False)
-    return _save(figure, path)
+    figure.tight_layout()
+    figure.savefig(path, dpi=200)
+    plt.close(figure)
 
 
 def ablation_figure(table, path):
-    """Forecast error beside known-effect recovery across topologies; error bars
-    are training-seed spread, not sampling uncertainty."""
+    """Forecast error beside known-effect recovery across topologies; bars are seed spread."""
     figure, axes = plt.subplots(1, 2, figsize=(7, 3.2))
     for axis, column, label in zip(
         axes,
@@ -228,17 +209,19 @@ def ablation_figure(table, path):
         axis.set_ylabel(label)
         axis.set_xlabel("message-passing topology")
     axes[0].legend(frameon=False, fontsize=7)
-    return _save(figure, path)
+    figure.tight_layout()
+    figure.savefig(path, dpi=200)
+    plt.close(figure)
 
 
-def stack(run, stage, arms):
-    """One table over a stage's finished arms: the placebo check for matching arms,
-    otherwise pooled recovery joined to forecast error, with arm settings as columns."""
+def stack(root, stage, arms):
+    """One table over the arms given: the placebo check for matching arms, otherwise
+    pooled recovery joined to forecast error; arm settings become columns."""
     rows = []
     for arm in arms:
-        folder = run / arm
+        folder = root / arm
         settings = json.loads((folder / "summary.json").read_text())["settings"]
-        carried = {k: settings[k] for k in CARRIED if k in settings}
+        carried = {k: settings[k] for k in CARRIED}
         if stage == "matching":
             rows.append(
                 pd.read_csv(folder / "effect_against_placebo.csv").assign(**carried, arm=arm)
@@ -253,76 +236,43 @@ def stack(run, stage, arms):
     return pd.concat(rows, ignore_index=True)
 
 
-def collect(run, out, stages):
-    """Result index and stacked paper tables, built beside `out` and swapped in whole.
-    An arm is good when `.done`, not `.failed`, with a summary; an artifact is ready
-    when its arm is good and the file exists; mixed provenance marks all incompatible."""
-    run, out = Path(run), Path(out)
-    done = {p.name for p in (run / ".done").glob("*")}
-    failed = {p.name for p in (run / ".failed").glob("*")}
-    arm_status, good, provenance = {}, {}, set()
+def collect(root, out, stages):
+    """The result index and stacked tables, built beside `out` and swapped in whole. An
+    arm counts once its `.done` marker and summary exist; a file a counted arm lacks is
+    missing; summaries from two revisions or two preparations make everything incompatible."""
+    root, out = Path(root), Path(out)
+    done = {p.name for p in (root / ".done").glob("*")}
+    good, provenance = set(), set()
     for stage, (_, _, arms) in stages.items():
-        good[stage] = []
         for task, arm in enumerate(arms):
-            marker, summary = f"{stage}-{task}", run / arm["name"] / "summary.json"
-            if marker in failed:
-                arm_status[arm["name"]] = "failed"
-            elif marker in done and summary.is_file():
-                arm_status[arm["name"]] = "ready"
-                good[stage].append(arm["name"])
+            summary = root / arm["name"] / "summary.json"
+            if f"{stage}-{task}" in done and summary.is_file():
+                good.add(arm["name"])
                 record = json.loads(summary.read_text())
-                provenance.add((record["code"], json.dumps(record["data"]["tables"])))
-            else:
-                arm_status[arm["name"]] = "missing"
-    if len(provenance) > 1:
-        arm_status = dict.fromkeys(arm_status, "incompatible")
+                provenance.add(json.dumps([record["code"], record["data"]], sort_keys=True))
 
-    def stage_status(stage):
-        statuses = {arm_status[a["name"]] for a in stages[stage][2]}
-        if statuses == {"ready"}:
-            return "ready"
-        if "incompatible" in statuses:
+    def status(ready, total):
+        if len(provenance) > 1:
             return "incompatible"
-        if "failed" in statuses:
-            return "failed"
-        return "partial" if "ready" in statuses else "missing"
+        return "ready" if ready == total else "partial" if ready else "missing"
 
     building = out.with_name(out.name + ".building")
     shutil.rmtree(building, ignore_errors=True)
     building.mkdir(parents=True)
     index = []
-    for label, description, relative in ARTIFACTS:
-        source = run / relative
-        status = arm_status[str(Path(relative).parent)]
-        if status == "ready" and not source.is_file():
-            status = "missing"  # a marker without its output is not a result
+    for relative in ARTIFACTS:
+        present = str(Path(relative).parent) in good and (root / relative).is_file()
+        index.append({"artifact": relative, "status": status(int(present), 1)})
+    for stage, files in STACKED.items():
+        arms = [a["name"] for a in stages[stage][2]]
+        have = [a for a in arms if a in good and all((root / a / f).is_file() for f in files)]
+        if have:
+            table = stack(root, stage, have)
+            table.to_csv(building / f"{stage}.csv", index=False)
+            if stage == "graph-ablation" and len(have) == len(arms):
+                ablation_figure(table, building / "fig_ablation.png")
         index.append(
-            {
-                "manuscript": label,
-                "description": description,
-                "status": status,
-                "source": str(source),
-                "rows": len(pd.read_csv(source)) if status == "ready" else 0,
-                "sha256": file_digest(source) if status == "ready" else "",
-            }
-        )
-    for label, description, stage in STACKED:
-        status = stage_status(stage)
-        frame = stack(run, stage, good[stage]) if good[stage] else pd.DataFrame()
-        target = building / f"{stage.replace('-', '_')}.csv"
-        if len(frame):
-            frame.to_csv(target, index=False)
-        if stage == "graph-ablation" and status == "ready":
-            ablation_figure(frame, building / "fig_ablation.png")
-        index.append(
-            {
-                "manuscript": label,
-                "description": description,
-                "status": status,
-                "source": str(out / target.name),
-                "rows": len(frame),
-                "sha256": file_digest(target) if len(frame) else "",
-            }
+            {"artifact": f"{out.name}/{stage}.csv", "status": status(len(have), len(arms))}
         )
     table = pd.DataFrame(index)
     table.to_csv(building / "result_index.csv", index=False)
