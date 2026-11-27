@@ -28,7 +28,13 @@ from traffic_spillovers.events import (
     processed_tables,
     views,
 )
-from traffic_spillovers.graph import GRAPH_FEATURES, ablate_edges, build_road_graph
+from traffic_spillovers.graph import (
+    GRAPH_FEATURES,
+    MATCH_LIMIT_M,
+    build_edge_index,
+    build_road_graph,
+    message_edges,
+)
 from traffic_spillovers.models import (
     CAPACITY,
     MODELS,
@@ -39,7 +45,13 @@ from traffic_spillovers.models import (
     exposure_effects,
     fit,
 )
-from traffic_spillovers.synthetic import exposure_labels, inject, matched_controls, treated_windows
+from traffic_spillovers.synthetic import (
+    control_windows,
+    exposure_labels,
+    inject,
+    matched_controls,
+    treated_windows,
+)
 
 FROZEN = {
     "speed_window": ("2024-07-01", "2026-04-01"),
@@ -53,6 +65,9 @@ FROZEN = {
     "drop_zero_speed": False,
     "graph_ablation": "real",
     "graph_seed": 42,
+    # Chosen before any training: on the frozen inputs k=5 gives the symmetrised arc
+    # count nearest the road graph's (5,896 against 5,428).
+    "proximity_k": 5,
     "seed": 42,
     "controls": 5,
     "hops": 2,
@@ -60,19 +75,23 @@ FROZEN = {
     "random_controls": False,
     "match_hops": 0,
     "match_target": False,
+    "holdout_pretrend": False,
+    "crash_distance_m": MATCH_LIMIT_M,
+    "bootstrap_draws": 1000,
     "models": MODELS,
     "effect_model": "gcn",
     "epochs": 20,
     "patience": 4,
+    "balance_exposure": False,
     "events": 200,
     "magnitude": (4.0, 12.0),
     "hop_decay": 0.45,
     "shape": "decay",
     "duration": 2.0,
     "placement": "uniform",
-    "injections": ("B0",),
 }
 SEEDS = (42, 43, 44)
+GRAPH_SEEDS = tuple(range(42, 52))  # ten relabellings; 42 is the original draw
 #: Benchmark 0 is the frozen injection; 1 a true zero on the outer rings; 2 the
 #: plateau shape; 3 confounded placement. (Not "null": pandas reads it back as NaN.)
 SCENARIOS = {
@@ -82,48 +101,75 @@ SCENARIOS = {
     "B3-congested": {"placement": "congested"},
 }
 
-#: stage -> (action, Slurm shape, arms); an arm lists only what it changes. One seed's
-#: fitted models serve the forecast table, the residual estimate and every injection.
+
+def graph_arm(name, topology, seed, model="gcn", graph_seed=FROZEN["graph_seed"]):
+    """One model on one message-passing graph at matched capacity, graph-derived inputs off."""
+    return {
+        "name": name,
+        "models": (model,),
+        "static_features": ("length_m",),
+        "graph_ablation": topology,
+        "graph_seed": graph_seed,
+        "seed": seed,
+        "effect_model": None,
+    }
+
+
+#: stage -> (action, Slurm shape, arms); an arm lists only what it changes. An arm fits
+#: each model once and scores it on every scenario with every estimator and control rule.
 STAGES = {
     "prepare": ("prepare", "cpu", [{"name": "audit"}]),
     "forecast": (
         "forecast",
         "gpu",
         [
-            {"name": "forecast/seed42", "injections": tuple(SCENARIOS)},
-            *[
-                {
-                    "name": f"forecast/seed{s}",
-                    "seed": s,
-                    "effect_model": None,
-                    "injections": tuple(SCENARIOS)[1:],
-                }
-                for s in SEEDS[1:]
-            ],
+            {"name": "forecast/seed42"},
+            *[{"name": f"forecast/seed{s}", "seed": s, "effect_model": None} for s in SEEDS[1:]],
         ],
     ),
     "event": ("event", "cpu", [{"name": "event"}]),
     "event-nozero": ("event", "cpu", [{"name": "event-nozero", "drop_zero_speed": True}]),
-    # RQ2: real / none / permuted topology at matched capacity, graph-derived
-    # features off, one topology draw; gcn at three seeds, stgcn at one.
+    # The original ablation: real / none / one relabelling; gcn at three seeds, stgcn at one.
     "graph-ablation": (
         "forecast",
         "gpu",
         [
-            {
-                "name": f"graph-ablation/{model}-{topology}-seed{seed}",
-                "models": (model,),
-                "static_features": ("length_m",),
-                "graph_ablation": topology,
-                "seed": seed,
-                "effect_model": None,
-            }
+            graph_arm(f"graph-ablation/{model}-{topology}-seed{seed}", topology, seed, model)
             for model, seeds in (("gcn", SEEDS), ("stgcn", (42,)))
             for seed in seeds
             for topology in ("real", "none", "permuted")
         ],
     ),
-    # RQ3: the exposure-conditioned pair beside the residual method, one injection per seed.
+    # Nine more relabellings crossed with the three seeds, so graph-draw and training
+    # variability separate; real and self-only at two more seeds for five paired ones.
+    "relabelling": (
+        "forecast",
+        "gpu",
+        [
+            *[
+                graph_arm(f"relabelling/gcn-permuted{g}-seed{seed}", "permuted", seed, graph_seed=g)
+                for g in GRAPH_SEEDS[1:]
+                for seed in SEEDS
+            ],
+            *[
+                graph_arm(f"relabelling/gcn-{topology}-seed{seed}", topology, seed)
+                for seed in (45, 46)
+                for topology in ("real", "none")
+            ],
+        ],
+    ),
+    # Message passing along travel, against it, and over geographic neighbours. Exposure
+    # rings, injection and targets stay on the undirected road graph in every arm.
+    "topology": (
+        "forecast",
+        "gpu",
+        [
+            graph_arm(f"topology/gcn-{topology}-seed{seed}", topology, seed)
+            for topology in ("downstream", "upstream", "proximity")
+            for seed in SEEDS
+        ],
+    ),
+    # The exposure-conditioned pair beside the residual method.
     "treatment": (
         "forecast",
         "gpu",
@@ -132,6 +178,23 @@ STAGES = {
                 "name": f"treatment/seed{seed}",
                 "models": ("treatment_mlp", "treatment_gcn", "gcn"),
                 "neighbour_hops": 1,
+                "seed": seed,
+                "effect_model": None,
+            }
+            for seed in SEEDS
+        ],
+    ),
+    # Exploratory: the same pair with every exposure state weighted equally in the loss,
+    # to test whether rare exposed cells explain attenuated head contrasts.
+    "treatment-balanced": (
+        "forecast",
+        "gpu",
+        [
+            {
+                "name": f"treatment-balanced/seed{seed}",
+                "models": ("treatment_mlp", "treatment_gcn"),
+                "neighbour_hops": 1,
+                "balance_exposure": True,
                 "seed": seed,
                 "effect_model": None,
             }
@@ -148,6 +211,14 @@ STAGES = {
             ],
             *[{"name": f"matching/matched-hop{hops}", "match_hops": hops} for hops in (1, 2)],
             {"name": "matching/matched-target", "match_target": True},
+        ],
+    ),
+    "sensitivity": (
+        "event",
+        "cpu",
+        [
+            {"name": "sensitivity/holdout-pretrend", "holdout_pretrend": True},
+            {"name": "sensitivity/within-25m", "crash_distance_m": 25},
         ],
     ),
     "report": ("report", "cpu", [{"name": "paper"}]),
@@ -202,7 +273,7 @@ def existing_tables(root, window):
     if provenance["window"] != window:
         raise ValueError(f"{root} holds tables for {provenance['window']}, not {window}")
     if set(provenance["rows"]) != {*TABLES, "crash_audit"}:
-        raise ValueError(f"{root} lists {sorted(provenance['rows'])}, not the five tables")
+        raise ValueError(f"{root} lists {sorted(provenance['rows'])}, not the six tables")
     for name, rows in provenance["rows"].items():
         found = pq.read_metadata(root / "processed" / f"{name}.parquet").num_rows
         if found != rows:
@@ -212,9 +283,16 @@ def existing_tables(root, window):
     }
 
 
+def message_graph(tables, segment_ids, edge_index, topology, graph_seed, k):
+    points = tables["segments"].set_index("segment_id").loc[segment_ids, ["x_m", "y_m"]].to_numpy()
+    directed = build_edge_index(tables["directed_edges"], segment_ids)
+    return message_edges(topology, graph_seed, edge_index, directed, points, k)
+
+
 def prepare(cfg, root, out, data_dir):
     """Acquire, match the frozen graph to the observed roads, write the contract tables
-    and their provenance unless already prepared; then the eligibility audit."""
+    and their provenance unless already prepared; then the eligibility, graph and
+    exposure-support audits."""
     window = [list(cfg["speed_window"]), list(cfg["crash_window"])]
     tables = existing_tables(root, window)
     if tables is None:
@@ -224,8 +302,8 @@ def prepare(cfg, root, out, data_dir):
         speeds = load_speed_dataset(speeds_dir, cfg["speed_window"])
         observed = np.unique(speeds.loc[speeds["speed"].notna(), "segment_id"])
         crashes = load_crash_dataset(crashes_dir, cfg["crash_window"])
-        segments, edges, audit, street_graph = build_road_graph(observed, crashes)
-        tables = processed_tables(speeds, audit, segments, edges, cfg["speed_window"])
+        segments, edges, directed, audit, street_graph = build_road_graph(observed, crashes)
+        tables = processed_tables(speeds, audit, segments, edges, directed, cfg["speed_window"])
         tables["crash_audit"] = audit
         write_tables(tables, root / "processed")
         provenance = {
@@ -238,7 +316,7 @@ def prepare(cfg, root, out, data_dir):
         (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
     audit = tables.pop("crash_audit")
-    sets, edge_index = build_windows(tables, cfg)
+    sets, edge_index = build_windows(tables, cfg, label_exposure=True)
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     stats = pre_event_stats(train.values.numpy(), train.history)
@@ -251,34 +329,71 @@ def prepare(cfg, root, out, data_dir):
     monthly.to_csv(out / "monthly_coverage.csv", index=False)
     events.to_csv(out / "events.csv", index=False)
     controls.to_csv(out / "controls.csv", index=False)
+    graphs = [(t, cfg["graph_seed"]) for t in ("real", "downstream", "upstream", "proximity")]
+    graphs += [("permuted", graph_seed) for graph_seed in GRAPH_SEEDS]
+    drawn = {
+        f"{topology}-{graph_seed}" if topology == "permuted" else topology: message_graph(
+            tables, segment_ids, edge_index, topology, graph_seed, cfg["proximity_k"]
+        )
+        for topology, graph_seed in graphs
+    }
+    graph_audit = results.graph_audit(drawn, train.num_roads)
+    graph_audit.to_csv(out / "graph_audit.csv", index=False)
+    results.exposure_support(train, stats[0]).to_csv(out / "exposure_support.csv", index=False)
     print(funnel.to_string(index=False))
+    print(graph_audit.to_string(index=False))
     write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
 
 
 def forecast(cfg, root, out, device):
-    """Fit the arm's models once; then the forecast table, with an `effect_model` the
-    paired residual estimate on real crashes, and known-effect recovery for every
-    injection (`corrected` subtracts the bias on matched controls, `raw` does not)."""
+    """Fit the arm's models once, reusing this arm's checkpoint from an interrupted run;
+    then the forecast table, with an `effect_model` the paired residual estimate on real
+    crashes, and every scenario's per-cell estimates. `corrected` subtracts the residual
+    on random eligible controls and `corrected-matched` on the controls nearest in
+    pre-event level and trend; `raw` does not correct; `exposure-head` contrasts two heads."""
     tables = load_tables(root / "processed")
     conditioned = any(name in TREATMENT for name in cfg["models"])
     sets, edge_index = build_windows(tables, cfg, label_exposure=conditioned)
     train, test = sets["train"], sets["test"]
-    edges = ablate_edges(edge_index, train.num_roads, cfg["graph_ablation"], cfg["graph_seed"])
+    segment_ids = np.sort(tables["segments"]["segment_id"].unique())
+    edges = message_graph(
+        tables,
+        segment_ids,
+        edge_index,
+        cfg["graph_ablation"],
+        cfg["graph_seed"],
+        cfg["proximity_k"],
+    )
     factual = {name: data.factual() for name, data in sets.items()} if conditioned else None
     fitted, metrics = {}, {}
     for name in cfg["models"]:
         set_seed(cfg["seed"])  # per model, so a subset reproduces the full list
-        print(f"training {name}", flush=True)
         supervision = factual if name in TREATMENT else sets
         model = build_model(name, supervision["train"])
-        fitted[name] = fit(model, supervision, edges, cfg["epochs"], cfg["patience"], device)
-        metrics[name] = evaluate(fitted[name], test, edges, device)
+        checkpoint = out / f"{name}.pt"
+        if checkpoint.is_file():
+            model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+        else:
+            print(f"training {name}", flush=True)
+            model = fit(
+                model,
+                supervision,
+                edges,
+                cfg["epochs"],
+                cfg["patience"],
+                device,
+                cfg["balance_exposure"],
+            )
+            if isinstance(model, torch.nn.Module):  # renamed whole, so a killed job leaves none
+                torch.save(model.state_dict(), checkpoint.with_suffix(".part"))
+                checkpoint.with_suffix(".part").replace(checkpoint)
+        fitted[name] = model
+        metrics[name] = evaluate(model, test, edges, device)
         print(f"  {name:16s} test MAE {metrics[name]['mae']:6.3f}")
     results.forecast_table(metrics).to_csv(out / "results.csv", index=False)
 
+    stats = pre_event_stats(train.values.numpy(), train.history)  # one grid under every split
     if cfg["effect_model"]:
-        segment_ids = np.sort(tables["segments"]["segment_id"].unique())
-        stats = pre_event_stats(train.values.numpy(), train.history)
         events, controls = event_datasets(
             train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"], stats
         )
@@ -295,13 +410,23 @@ def forecast(cfg, root, out, device):
         estimate.to_csv(out / "effect_estimate.csv", index=False)
         print(estimate.to_string(index=False))
 
-    recovery = []
+    cells, truths, balance = [], [], []
     trained_cells = fitted_cells(train)
-    for scenario in cfg["injections"]:
-        values, events, truth = inject(test, edge_index, {**cfg, **SCENARIOS[scenario]})
-        pairs, control_windows = matched_controls(
-            test, events, truth, trained_cells, cfg["controls"], cfg["seed"]
-        )
+    chosen, control_arm = None, {}
+    for scenario, change in SCENARIOS.items():
+        values, events, truth = inject(test, edge_index, {**cfg, **change})
+        # One set of events, truth and eligible origins; the two rules differ only in
+        # which eligible origins they keep, and one forward pass serves both.
+        pairs = {
+            estimator: matched_controls(
+                test, events, truth, trained_cells, cfg["controls"], cfg["seed"], stats, nearest
+            )
+            for estimator, nearest in (("corrected", False), ("corrected-matched", True))
+        }
+        drawn = pd.concat(pairs.values())
+        if not drawn.equals(chosen):  # B0 to B2 place the same events
+            chosen, control_arm = drawn, {}
+            untreated = control_windows(test, chosen)
         treated = treated_windows(test, values, events, truth)
         if conditioned:
             treated.exposure = torch.from_numpy(exposure_labels(truth, values.shape)).long()
@@ -314,23 +439,51 @@ def forecast(cfg, root, out, device):
                 scored = {"exposure-head": contrast.rename(columns={"effect": "estimated"})}
             else:
                 event_arm = effects(model, treated, edges, device).merge(identity, on="origin")
-                corrected = causal.control_corrected(
-                    event_arm, effects(model, control_windows, edges, device), pairs
-                )
+                if name not in control_arm:  # untreated, so scored once per set of controls
+                    control_arm[name] = effects(model, untreated, edges, device)
                 scored = {
-                    "corrected": corrected,
-                    "raw": corrected.assign(estimated=corrected.effect),
+                    estimator: causal.control_corrected(event_arm, control_arm[name], rule)
+                    for estimator, rule in pairs.items()
                 }
-            for estimator, frame in scored.items():
-                recovery.append(
-                    causal.effect_recovery(frame, truth).assign(
-                        scenario=scenario, model=name, estimator=estimator
-                    )
+                # On the corrected cells, where its error is the untreated forecast error.
+                scored["raw"] = scored["corrected"].assign(estimated=scored["corrected"].effect)
+            cells += [
+                frame[["event_id", "road", "minutes", "estimated"]].assign(
+                    scenario=scenario, model=name, estimator=estimator
                 )
+                for estimator, frame in scored.items()
+            ]
+        event_roads = truth[["event_id", "road"]].drop_duplicates()
+        balance += [
+            {
+                "scenario": scenario,
+                "seed": cfg["seed"],
+                "estimator": estimator,
+                "events": len(events),
+                "events_with_controls": rule["event_id"].nunique(),
+                "event_roads": len(event_roads),
+                "event_roads_with_controls": len(rule.drop_duplicates(["event_id", "road"])),
+                "controls": len(rule),
+                "level_gap_mph": round(float(rule["level_gap"].abs().mean()), 3),
+                "trend_gap_mph": round(float(rule["trend_gap"].abs().mean()), 3),
+            }
+            for estimator, rule in pairs.items()
+        ]
+        truths.append(truth.assign(scenario=scenario, seed=cfg["seed"]))
         truth.to_csv(out / f"truth_{scenario}.csv", index=False)
         print(f"{scenario}: {len(events)} of {cfg['events']} events, {len(truth):,} cells")
-    if recovery:
-        pd.concat(recovery, ignore_index=True).to_csv(out / "effect_recovery.csv", index=False)
+    cell = ["scenario", "seed", "event_id", "origin", "road", "hop", "minutes", "true_effect"]
+    truth = pd.concat(truths, ignore_index=True)[cell]
+    cells = pd.concat(cells, ignore_index=True).merge(
+        truth, on=["scenario", "event_id", "road", "minutes"], validate="m:1"
+    )
+    cells = cells.rename(columns={"estimated": "estimated_effect"}).assign(
+        graph=cfg["graph_ablation"], graph_seed=cfg["graph_seed"]
+    )
+    cells = cells[["model", "estimator", *cell, "estimated_effect", "graph", "graph_seed"]]
+    cells.to_parquet(out / "cells.parquet", index=False)
+    causal.recovery_table(cells, truth).to_csv(out / "effect_recovery.csv", index=False)
+    pd.DataFrame(balance).to_csv(out / "control_balance.csv", index=False)
     write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
 
 
@@ -341,37 +494,75 @@ def event(cfg, root, out):
     train = sets["train"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     stats = pre_event_stats(train.values.numpy(), train.history)
+    match_stats = stats
+    if cfg["holdout_pretrend"]:
+        # Controls are chosen on the history before the last `leads` bins, so the placebo
+        # on those bins tests observations the matching never read.
+        match_stats = pre_event_stats(
+            train.values.numpy(), train.history - cfg["leads"], cfg["leads"]
+        )
     table, pairs = event_datasets(
         train,
         tables["crashes"],
         segment_ids,
         cfg["controls"],
         cfg["seed"],
-        stats,
+        match_stats,
         held_out=False,
         match_pre_event=not cfg["random_controls"],
         match_hops=cfg["match_hops"],
         edge_index=edge_index,
     )
-    events = table.rename(columns={"crash_record_id": "event_id"})
-    controls = pairs.rename(columns={"crash_record_id": "event_id"})
+    crashes = tables[
+        "crashes"
+    ]  # a stricter location match keeps the event, its segment and controls
+    near = crashes.loc[crashes["distance_m"] <= cfg["crash_distance_m"], "crash_record_id"]
+    events = table[table["crash_record_id"].isin(near)].rename(
+        columns={"crash_record_id": "event_id"}
+    )
+    controls = pairs[pairs["crash_record_id"].isin(near)].rename(
+        columns={"crash_record_id": "event_id"}
+    )
     print(f"{len(events):,} events, {len(controls):,} control pairs, {train.num_roads} roads")
 
-    reported = causal.reported_cells(tables["crashes"], train.times, segment_ids)
+    reported = causal.reported_cells(crashes, train.times, segment_ids)
     did, availability, dropped = causal.event_study(
         train, events, controls, edge_index, cfg["hops"], stats, reported, cfg["match_target"]
+    )
+    before, _, _ = causal.event_study(
+        train,
+        events,
+        controls,
+        edge_index,
+        cfg["hops"],
+        stats,
+        match_target=cfg["match_target"],
+        steps=np.arange(1 - train.history, 1),
     )
     available = causal.summarise(did)
     cohort = causal.fixed_cohort(did)
     placebo = causal.pre_trends(train, events, controls, edge_index, cfg["hops"], cfg["leads"])
     checked = causal.against_placebo(available, placebo)
+    third = did.groupby("hop")["baseline"].transform(
+        lambda level: pd.qcut(level.rank(method="first"), 3, labels=["slow", "middle", "fast"])
+    )
     written = {
         "effect_by_hop": available,
         "effect_excluding_overlaps": causal.summarise(did[~did["other_crash"]]),
         "effect_fixed_cohort": causal.summarise(cohort) if len(cohort) else pd.DataFrame(),
         "effect_duration": causal.effect_duration(available),
         "effect_against_placebo": checked,
+        "effect_uncertainty": causal.interval_sensitivity(
+            did, events, cfg["bootstrap_draws"], cfg["seed"]
+        ),
+        "effect_by_pre_speed": pd.concat(
+            causal.summarise(cells, ["hop"]).assign(pre_speed=name)
+            for name, cells in did.groupby(third, observed=True)
+        ),
         "pre_trends": placebo,
+        # Descriptive: the level is taken over these same twelve bins, and unless
+        # `holdout_pretrend` the matching read them too.
+        "pre_trajectory": causal.summarise(pd.concat([before, did])),
         "covariate_balance": causal.covariate_balance(
             train, events, controls, tables["segments"], segment_ids, stats
         ),

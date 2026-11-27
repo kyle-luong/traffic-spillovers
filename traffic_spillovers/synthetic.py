@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 
 from traffic_spillovers.data import BIN_MINUTES
-from traffic_spillovers.events import control_finder
+from traffic_spillovers.events import control_finder, nearest_pre_event
 from traffic_spillovers.graph import hop_rings
 
 FLOOR = 0.0
@@ -106,24 +106,45 @@ def treated_windows(reference, values, events, truth):
     return data
 
 
-def matched_controls(reference, events, truth, fitted, controls, seed):
-    """Untreated controls by the real-crash rule, never a fitted cell; one window per origin."""
+def matched_controls(reference, events, truth, fitted, controls, seed, stats, nearest):
+    """Untreated control origins for every disruption road, never a fitted cell: a seeded
+    random draw among the eligible, or with `nearest` those closest on the road's pre-event
+    level and trend (the real-crash rule). `stats` must come from the untreated series."""
     eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
+    spread = [max(float(np.nanstd(stat)), 1e-6) for stat in stats]
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))
     pairs = []
     wanted = truth[["event_id", "road"]].drop_duplicates()
     for event_id, road in zip(wanted["event_id"], wanted["road"], strict=True):
-        candidates = eligible(int(origin_of[event_id]), int(road))
-        if len(candidates):
+        origin, road = int(origin_of[event_id]), int(road)
+        candidates = eligible(origin, road)
+        if not len(candidates):
+            continue
+        if nearest:
+            drawn = nearest_pre_event(candidates, origin, road, stats, spread, controls)
+        else:
             drawn = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
-            pairs += [{"event_id": event_id, "road": int(road), "origin": int(t)} for t in drawn]
-    table = pd.DataFrame(pairs)
-    if table.empty:
+        pairs += [
+            {
+                "event_id": event_id,
+                "road": road,
+                "origin": int(t),
+                "level_gap": float(stats[0][t, road] - stats[0][origin, road]),
+                "trend_gap": float(stats[1][t, road] - stats[1][origin, road]),
+            }
+            for t in drawn
+        ]
+    if not pairs:
         raise ValueError(
             "no disruption road has an eligible control; the held-out split is too short"
         )
-    origins = np.unique(table["origin"].to_numpy())
+    return pd.DataFrame(pairs)
+
+
+def control_windows(reference, pairs):
+    """One untreated window per control origin, scoring only the roads paired with it."""
+    origins = np.unique(pairs["origin"].to_numpy())
     only = np.zeros((len(origins), reference.num_roads), dtype=bool)
-    only[np.searchsorted(origins, table["origin"].to_numpy()), table["road"].to_numpy()] = True
-    return table, reference.at(origins, only)
+    only[np.searchsorted(origins, pairs["origin"].to_numpy()), pairs["road"].to_numpy()] = True
+    return reference.at(origins, only)

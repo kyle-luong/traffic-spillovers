@@ -7,10 +7,11 @@ import numpy as np
 import pandas as pd
 
 from traffic_spillovers.data import BIN_MINUTES
-from traffic_spillovers.events import crash_index, pre_event_stats
+from traffic_spillovers.events import WEEK_SLOTS, crash_index, pre_event_stats
 from traffic_spillovers.graph import hop_rings, neighbourhood
 
 BALANCE_FEATURES = ("length_m", "degree", "betweenness")
+CELL = ["scenario", "seed", "event_id", "road", "minutes"]
 
 
 def reported_cells(crashes, times, segment_ids):
@@ -21,11 +22,16 @@ def reported_cells(crashes, times, segment_ids):
     return cells
 
 
-def arm_table(reference, frame, edge_index, hops, stats, reported=None, require_clean_post=False):
+def arm_table(
+    reference, frame, edge_index, hops, stats, reported=None, require_clean_post=False, steps=None
+):
     """Speed minus the window's own pre-event level per ring road and step, for roads with
-    a crash-free observed pre span; `other_crash` flags a second report within one hop."""
+    a crash-free observed pre span; `other_crash` flags a second report within one hop.
+    `steps` are bins relative to the origin, the horizon by default; zero and below are
+    the pre-event bins the level itself was taken over."""
     values, clean = reference.values.numpy(), reference.clean.numpy()
     history, horizon = reference.history, reference.horizon
+    steps = np.arange(1, horizon + 1) if steps is None else steps
     rings = hop_rings(edge_index, reference.num_roads, hops)
     levels, trends = stats
     near_reports = None
@@ -62,24 +68,17 @@ def arm_table(reference, frame, edge_index, hops, stats, reported=None, require_
                     if hop <= 1:  # the index crash's own report is the treatment
                         hits[0] -= 1
                     second = bool((hits > 0).any())
-                for step in range(horizon):
-                    speed = values[origin + 1 + step, other]
-                    if np.isfinite(speed):
-                        rows.append(
-                            {
-                                "event_id": event_id,
-                                "origin": origin,
-                                "road": other,
-                                "hop": hop,
-                                "minutes": (step + 1) * BIN_MINUTES,
-                                "observed": float(speed),
-                                "baseline": float(level),
-                                "trend": float(trends[origin, other]),
-                                "delta": float(speed) - float(level),
-                                "other_crash": second,
-                            }
-                        )
-    table = pd.DataFrame(rows)
+                rows.append((event_id, origin, other, hop, second))
+    table = pd.DataFrame(rows, columns=["event_id", "origin", "road", "hop", "other_crash"])
+    table = table.loc[table.index.repeat(len(steps))].reset_index(drop=True)
+    step = np.tile(steps, len(rows))
+    at = (table["origin"].to_numpy(np.int64), table["road"].to_numpy(np.int64))
+    table["minutes"] = step * BIN_MINUTES
+    table["observed"] = values[at[0] + step, at[1]].astype("float64")
+    table["baseline"] = levels[at]
+    table["trend"] = trends[at]
+    table["delta"] = table["observed"] - table["baseline"]
+    table = table[np.isfinite(table["observed"])].reset_index(drop=True)
     if table.empty:
         raise ValueError("no window has a ring road with a crash-free, observed pre-event span")
     availability = pd.DataFrame(
@@ -108,12 +107,22 @@ def nearest_on_target(crash_arm, control_arm):
 
 
 def event_study(
-    reference, events, controls, edge_index, hops, stats, reported=None, match_target=False
+    reference,
+    events,
+    controls,
+    edge_index,
+    hops,
+    stats,
+    reported=None,
+    match_target=False,
+    steps=None,
 ):
     """DiD cells (controls averaged within the cell), availability by arm, drops per hop."""
-    crash_arm, crash_seen = arm_table(reference, events, edge_index, hops, stats, reported)
+    crash_arm, crash_seen = arm_table(
+        reference, events, edge_index, hops, stats, reported, steps=steps
+    )
     control_arm, control_seen = arm_table(
-        reference, controls, edge_index, hops, stats, require_clean_post=True
+        reference, controls, edge_index, hops, stats, require_clean_post=True, steps=steps
     )
     if match_target:
         control_arm = nearest_on_target(crash_arm, control_arm)
@@ -131,28 +140,62 @@ def event_study(
     return merged, availability, dropped
 
 
-def summarise(did):
-    """By hop and step with event-clustered 95% intervals: cells are averaged within an
-    event first, so `events` is the sample size, not `n`."""
-    per_event = did.groupby(["hop", "minutes", "event_id"], as_index=False)["did"].mean()
+def summarise(did, by=("hop", "minutes")):
+    """Per `by` group with event-clustered 95% intervals: cells are averaged within an
+    event first, so `events` is the sample size, not `n`. `by=("hop",)` is the whole hour."""
+    by = list(by)
+    per_event = did.groupby([*by, "event_id"], as_index=False)["did"].mean()
     rows = []
-    for (hop, minutes), group in per_event.groupby(["hop", "minutes"]):
-        cells = did[(did.hop == hop) & (did.minutes == minutes)]
+    for key, group in per_event.groupby(by):
         mean = float(group["did"].mean())
         half = 1.96 * float(group["did"].sem()) if len(group) > 1 else float("nan")
         rows.append(
             {
-                "hop": int(hop),
-                "minutes": int(minutes),
+                **{name: int(value) for name, value in zip(by, key, strict=True)},
                 "events": int(len(group)),
-                "roads": int(cells.road.nunique()),
-                "n": int(len(cells)),
                 "effect": round(mean, 3),
                 "low": round(mean - half, 3) if np.isfinite(half) else None,
                 "high": round(mean + half, 3) if np.isfinite(half) else None,
             }
         )
-    return pd.DataFrame(rows)
+    cells = did.groupby(by, as_index=False).agg(roads=("road", "nunique"), n=("did", "size"))
+    table = pd.DataFrame(rows).merge(cells, on=by)
+    return table[[*by, "events", "roads", "n", "effect", "low", "high"]]
+
+
+def interval_sensitivity(did, events, draws, seed):
+    """`summarise`'s nominal intervals (block `event`) beside percentile intervals from
+    resampling whole blocks of events: every crash on one crash road, or every crash in
+    one seven-day block of the grid. Rows without `minutes` are the whole hour. This
+    widens intervals for repeated-road or shared-week dependence; it identifies nothing."""
+    crash = events.set_index("event_id")
+    blocks = {"road": crash["road"], "week": crash["origin"] // WEEK_SLOTS}
+    rng = np.random.default_rng(seed)
+    frames = []
+    for by in (["hop"], ["hop", "minutes"]):
+        nominal = summarise(did, by)
+        frames.append(nominal.assign(block="event", blocks=nominal["events"]))
+        per_event = did.groupby([*by, "event_id"], as_index=False)["did"].mean()
+        for name, block in blocks.items():
+            per_event["block"] = per_event["event_id"].map(block).to_numpy()
+            rows = []
+            for key, group in per_event.groupby(by):
+                total = group.groupby("block")["did"].agg(["sum", "size"]).to_numpy()
+                pick = rng.integers(0, len(total), (draws, len(total)))
+                means = total[pick, 0].sum(axis=1) / total[pick, 1].sum(axis=1)
+                low, high = np.percentile(means, [2.5, 97.5])
+                rows.append(
+                    {
+                        **dict(zip(by, key, strict=True)),
+                        "block": name,
+                        "blocks": len(total),
+                        "low": round(float(low), 3),
+                        "high": round(float(high), 3),
+                    }
+                )
+            frames.append(pd.DataFrame(rows).merge(nominal[[*by, "effect"]], on=by))
+    table = pd.concat(frames, ignore_index=True)
+    return table[["hop", "minutes", "block", "blocks", "effect", "low", "high"]]
 
 
 def effect_duration(summary):
@@ -290,35 +333,73 @@ def control_corrected(event, control, pairs):
     return merged
 
 
-def effect_recovery(estimate, truth):
-    """Recovery pooled, per hop and per step; the mph columns are event-weighted so they compose."""
-    joined = estimate.merge(
-        truth[["event_id", "road", "minutes", "hop", "true_effect"]],
-        on=["event_id", "road", "minutes"],
-        validate="1:1",
-    )
+def common_cells(cells, by):
+    """The cells every `by` variant estimated, per scenario and seed: the exact intersection
+    of event-road-step cells, so the variants are compared on one support."""
+    variant = cells.groupby(by, sort=False).ngroup()
+    have = variant.groupby([cells[name] for name in CELL]).transform("nunique")
+    want = variant.groupby([cells["scenario"], cells["seed"]]).transform("nunique")
+    return cells[have == want]
 
-    def row(frame, group, value):
-        error = frame["estimated"] - frame["true_effect"]
-        per_event = error.groupby(frame["event_id"]).mean()
-        half = 1.96 * float(per_event.sem()) if len(per_event) > 1 else float("nan")
-        by_event = frame.groupby("event_id")[["estimated", "true_effect"]].mean()
-        bias = float(per_event.mean())
-        return {
-            "group": group,
-            "value": value,
-            "n": len(frame),
-            "events": frame["event_id"].nunique(),
-            "true_mph": round(float(by_event["true_effect"].mean()), 3),
-            "estimated_mph": round(float(by_event["estimated"].mean()), 3),
-            "bias_mph": round(bias, 3),
-            "bias_low": round(bias - half, 3) if np.isfinite(half) else None,
-            "bias_high": round(bias + half, 3) if np.isfinite(half) else None,
-            "effect_mae": round(float(error.abs().mean()), 3),
-            "effect_rmse": round(float(np.sqrt((error**2).mean())), 3),
-        }
 
-    rows = [row(joined, "pooled", "all")]
-    rows += [row(g, "hop", int(k)) for k, g in joined.groupby("hop")]
-    rows += [row(g, "minutes", int(k)) for k, g in joined.groupby("minutes")]
+def recovery(cells, by):
+    """Effect recovery per `by` group, which must hold one scenario and seed so an event is
+    one event. `_cell` columns weight every cell equally; `_event` columns average within
+    an event first, so an event with many ring roads counts once. `slope` regresses the
+    estimate on the truth over cells: 1 is calibrated, 0 ignores the realised size."""
+    error = cells["estimated_effect"] - cells["true_effect"]
+    cells = cells.assign(error=error, absolute=error.abs(), square=error**2)
+    columns = ["true_effect", "estimated_effect", "error", "absolute"]
+    events = cells.groupby([*by, "event_id"], observed=True)[columns].mean()
+    rows = []
+    for key, frame in cells.groupby(by, observed=True):
+        event = events.loc[key]
+        half = 1.96 * float(event["error"].sem()) if len(event) > 1 else float("nan")
+        bias = float(event["error"].mean())
+        spread = float(frame["true_effect"].var())
+        rows.append(
+            {
+                **dict(zip(by, key, strict=True)),
+                "cells": len(frame),
+                "events": len(event),
+                "true_event": round(float(event["true_effect"].mean()), 3),
+                "estimated_event": round(float(event["estimated_effect"].mean()), 3),
+                "bias_event": round(bias, 3),
+                "bias_event_low": round(bias - half, 3) if np.isfinite(half) else None,
+                "bias_event_high": round(bias + half, 3) if np.isfinite(half) else None,
+                "mae_event": round(float(event["absolute"].mean()), 3),
+                "bias_cell": round(float(frame["error"].mean()), 3),
+                "mae_cell": round(float(frame["absolute"].mean()), 3),
+                "rmse_cell": round(float(np.sqrt(frame["square"].mean())), 3),
+                "slope": round(
+                    float(frame["true_effect"].cov(frame["estimated_effect"])) / spread, 3
+                )
+                if spread > 0
+                else None,
+            }
+        )
     return pd.DataFrame(rows)
+
+
+def recovery_table(cells, truth):
+    """Recovery of every (model, estimator) and of a zero-effect predictor, pooled and by
+    ring, step and realised size, on each estimator's own cells (`native`) and on the
+    cells all of them share (`common`)."""
+    zero = truth.assign(model="zero", estimator="zero", estimated_effect=0.0)
+    scored = pd.concat([cells, zero], ignore_index=True)
+    scored["magnitude"] = pd.cut(
+        -scored["true_effect"],
+        [-np.inf, 0, 2, 5, np.inf],
+        labels=["none", "0-2 mph", "2-5 mph", "over 5 mph"],
+    )
+    keys = ["scenario", "seed", "model", "estimator"]
+    supports = {"native": scored, "common": common_cells(scored, ["model", "estimator"])}
+    tables = []
+    for support, frame in supports.items():
+        tables.append(recovery(frame, keys).assign(group="pooled", value="all", support=support))
+        for group in ("hop", "minutes", "magnitude"):
+            table = recovery(frame, [*keys, group]).rename(columns={group: "value"})
+            tables.append(table.assign(group=group, support=support))
+    table = pd.concat(tables, ignore_index=True)
+    lead = [*keys, "support", "group", "value"]
+    return table[[*lead, *table.columns.drop(lead)]]

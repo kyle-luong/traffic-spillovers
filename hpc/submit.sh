@@ -43,7 +43,7 @@ submit() {  # stage dependency -> job id; nothing when every arm is done
     # shellcheck disable=SC2086
     sbatch --parsable --account=$ACCOUNT $resources $array ${2:+--dependency=$2 --kill-on-invalid-dep=yes} \
         --job-name="spill-$1" --output="$OUT_DIR/logs/$1-%j.log" \
-        hpc/job.sh "$1" "$OUT_DIR" "$DATA_DIR" "$device" | cut -d';' -f1
+        "$OUT_DIR/src/hpc/job.sh" "$1" "$OUT_DIR" "$DATA_DIR" "$device" | cut -d';' -f1
 }
 
 prepare=$(submit prepare "")

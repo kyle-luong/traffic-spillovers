@@ -37,6 +37,13 @@ def masked_loss(pred, y, mask):
     return masked_error(pred, y, mask).abs().sum() / count if count else (pred * 0).sum()
 
 
+def balanced_loss(pred, y, mask, exposure):
+    """Each exposure state present in the batch weighs the same, however rare its cells."""
+    error = masked_error(pred, y, mask).abs()
+    states = [mask & (exposure == state) for state in range(len(EXPOSURES))]
+    return torch.stack([error[cells].mean() for cells in states if cells.any()]).mean()
+
+
 def last_observed(x, x_mask):
     newest = x_mask.shape[1] - 1 - torch.flip(x_mask, [1]).float().argmax(dim=1)
     value = x[..., 0].gather(1, newest.unsqueeze(1)).squeeze(1)
@@ -167,7 +174,7 @@ def predict(model, batch, edge_index):
     return model.predict(batch)
 
 
-def fit(model, sets, edge_index, epochs, patience, device):
+def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=False):
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"])
     where = torch.device(device)
@@ -180,7 +187,11 @@ def fit(model, sets, edge_index, epochs, patience, device):
         model.train()
         for batch in loader:
             batch = on_device(batch, where)
-            loss = masked_loss(predict(model, batch, edge_index), batch["y"], batch["y_mask"])
+            scored = (predict(model, batch, edge_index), batch["y"], batch["y_mask"])
+            if balance_exposure:
+                loss = balanced_loss(*scored, batch["exposure"])
+            else:
+                loss = masked_loss(*scored)
             optimiser.zero_grad(set_to_none=True)
             loss.backward()
             optimiser.step()

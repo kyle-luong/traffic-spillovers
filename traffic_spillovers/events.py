@@ -21,8 +21,8 @@ FEATURES = ("speed", "tod_sin", "tod_cos", "dow_sin", "dow_cos")
 EXPOSURES = ("none", "own", "hop1", "hop2")
 
 
-def processed_tables(speeds, crash_audit, segments, edges, window):
-    """The four contract tables over segments observed in the window; only the window's
+def processed_tables(speeds, crash_audit, segments, edges, directed, window):
+    """The contract tables over segments observed in the window; only the window's
     upper bound filters crashes, since contamination runs forward from an earlier one."""
     observed = set(speeds.loc[speeds["speed"].notna(), "segment_id"].unique())
     keep = np.array(sorted(observed & set(segments["segment_id"])))
@@ -31,13 +31,15 @@ def processed_tables(speeds, crash_audit, segments, edges, window):
     crashes["segment_id"] = crashes["segment_id"].astype("int64")
     crashes = crashes.loc[crashes["segment_id"].isin(keep)]
     crashes = crashes.loc[crashes["crash_time"] < pd.Timestamp(window[1])]
+    columns = ["crash_record_id", "crash_time", "segment_id", "distance_m"]
     return {
         "speeds": speeds.loc[speeds["segment_id"].isin(keep)].reset_index(drop=True),
-        "crashes": crashes[["crash_record_id", "crash_time", "segment_id"]].reset_index(drop=True),
+        "crashes": crashes[columns].reset_index(drop=True),
         "segments": segments.loc[segments["segment_id"].isin(keep)].reset_index(drop=True),
-        "edges": edges.loc[edges["src"].isin(keep) & edges["dst"].isin(keep)].reset_index(
-            drop=True
-        ),
+        **{
+            name: arcs.loc[arcs["src"].isin(keep) & arcs["dst"].isin(keep)].reset_index(drop=True)
+            for name, arcs in (("edges", edges), ("directed_edges", directed))
+        },
     }
 
 
@@ -63,9 +65,9 @@ def encode_static(segments, segment_ids, columns):
     return ((values - values.mean(0)) / np.where(spread > 0, spread, 1.0)).astype("float32")
 
 
-def pre_event_stats(values, history):
-    """Per bin and road: the mean over the `history` bins ending there, and the second
-    half's mean minus the first half's; NaN where unobserved."""
+def pre_event_stats(values, history, lag=0):
+    """Per bin and road: the mean over the `history` bins ending `lag` bins earlier, and
+    the second half's mean minus the first half's; NaN where unobserved."""
     bins, roads = values.shape
     finite = np.isfinite(values)
     # float64 running sums: a float32 cumsum over a year of bins loses ~0.01 mph.
@@ -86,7 +88,7 @@ def pre_event_stats(values, history):
         return summed
 
     half = history // 2
-    return mean(history, 0), mean(half, 0) - mean(history - half, half)
+    return mean(history, lag), mean(half, lag) - mean(history - half, half + lag)
 
 
 def smooth_over_neighbourhood(stat, reach):
@@ -174,6 +176,17 @@ def fitted_cells(reference):
     for step in range(1, reference.horizon + 1):
         trained[origins + step] |= fitted
     return trained
+
+
+def nearest_pre_event(candidates, origin, road, stats, spread, controls):
+    """The `controls` candidate origins nearest this road's pre-event level and trend."""
+    terms = [
+        np.abs(stat[candidates, road] - stat[origin, road]) / scale
+        for stat, scale in zip(stats, spread, strict=True)
+    ]
+    gap = np.nansum(terms, axis=0)  # level alone when a trend is unobserved
+    gap[np.all(np.isnan(terms), axis=0)] = np.inf
+    return candidates[np.argsort(gap, kind="stable")[:controls]]
 
 
 def control_finder(reference, fitted=None):
@@ -395,13 +408,7 @@ def event_datasets(
         }
         events.append({**shared, "crash_time": times[int(crash_bin)], "origin": origin})
         if match_pre_event:
-            terms = [
-                np.abs(stat[candidates, road] - stat[origin, road]) / scale
-                for stat, scale in zip((level, trend), spread, strict=True)
-            ]
-            gap = np.nansum(terms, axis=0)  # level alone when a trend is unobserved
-            gap[np.all(np.isnan(terms), axis=0)] = np.inf
-            chosen = candidates[np.argsort(gap, kind="stable")[:controls]]
+            chosen = nearest_pre_event(candidates, origin, road, (level, trend), spread, controls)
         else:
             chosen = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
         pairs += [{**shared, "origin": int(t)} for t in np.atleast_1d(chosen)]

@@ -1,4 +1,4 @@
-"""The road graph: segment identity, crash matching, hops, topology ablation."""
+"""The road graph: segment identity, crash matching, hops, message-passing topologies."""
 
 import gzip
 import hashlib
@@ -16,6 +16,7 @@ import pandas as pd
 import scipy.sparse as sp
 import torch
 from pyproj import Transformer
+from scipy.spatial import cKDTree
 from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
@@ -26,6 +27,7 @@ MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to n
 CORRIDOR_M = 40
 SUPPORT = 0.6
 GRAPH_FEATURES = ("degree", "betweenness")  # graph-derived, so an ablation leaves them stale
+U_TURN_DEGREES = 150  # a sharper reversal between two OSM edges is not a through movement
 
 
 def _street(name):
@@ -92,11 +94,20 @@ def match_roads(segments_json, projected, keep):
                     "edge_key": key,
                     "segment_id": segment,
                     "length_m": float(edge.get("length", 0.0)),
+                    "dx": float(vector[0]),
+                    "dy": float(vector[1]),
                 }
             )
     if not matches:
         raise ValueError("no OSM edge matched a traffic segment")
-    return pd.DataFrame(matches)
+    midpoints = pd.DataFrame(
+        {
+            "segment_id": frame.segment_id.to_numpy(),
+            "x_m": frame.geometry.centroid.x.to_numpy(),
+            "y_m": frame.geometry.centroid.y.to_numpy(),
+        }
+    )
+    return pd.DataFrame(matches), midpoints
 
 
 def match_crashes(crashes, projected, roads):
@@ -156,6 +167,24 @@ def segment_graph(roads):
     return graph
 
 
+def directed_transitions(roads):
+    """Segment A -> B when a matched OSM edge of A ends at the junction a matched edge of B
+    leaves, U-turns excluded. The frozen network carries no turn restrictions, so this
+    approximates feasible downstream connectivity rather than legal movements."""
+    leaving = defaultdict(list)
+    for row in roads.itertuples():
+        leaving[int(row.edge_u)].append(row)
+    limit = np.cos(np.radians(U_TURN_DEGREES))
+    pairs = set()
+    for arriving in roads.itertuples():
+        for departing in leaving[int(arriving.edge_v)]:
+            scale = np.hypot(arriving.dx, arriving.dy) * np.hypot(departing.dx, departing.dy)
+            turn = arriving.dx * departing.dx + arriving.dy * departing.dy
+            if arriving.segment_id != departing.segment_id and scale and turn / scale > limit:
+                pairs.add((int(arriving.segment_id), int(departing.segment_id)))
+    return pd.DataFrame(sorted(pairs), columns=["src", "dst"])
+
+
 def segment_tables(graph):
     nx.set_node_attributes(graph, dict(graph.degree()), "degree")
     # Weighted betweenness depends on exact weight ties and moves at the 1e-2 level
@@ -172,17 +201,20 @@ def segment_tables(graph):
 
 def build_road_graph(observed, crashes):
     """The committed street network (never re-downloaded: a fresh one renumbers its
-    nodes) matched to the observed segments; segments, edges, crash audit, network digest."""
+    nodes) matched to the observed segments; segments with their midpoints, undirected
+    and directed edges, crash audit, network digest."""
     raw = gzip.decompress((DATA / "chicago_road_network.graphml.gz").read_bytes())
     projected = ox.project_graph(ox.load_graphml(graphml_str=raw.decode()))
-    roads = match_roads(DATA / "chicago-traffic-segments.json", projected, observed)
+    roads, midpoints = match_roads(DATA / "chicago-traffic-segments.json", projected, observed)
     audit = match_crashes(crashes, projected, roads)
     segments, edges = segment_tables(segment_graph(roads))
+    segments = segments.merge(midpoints, on="segment_id", validate="1:1")
+    directed = directed_transitions(roads)
     print(
-        f"{len(segments):,} segments, {len(edges):,} arcs; crashes "
+        f"{len(segments):,} segments, {len(edges):,} arcs, {len(directed):,} directed; crashes "
         + ", ".join(f"{k}={v:,}" for k, v in audit.match_status.value_counts().items())
     )
-    return segments, edges, audit, hashlib.sha256(raw).hexdigest()
+    return segments, edges, directed, audit, hashlib.sha256(raw).hexdigest()
 
 
 def build_edge_index(edges, segment_ids):
@@ -217,11 +249,27 @@ def hop_rings(edge_index, num_roads, hops):
     return [[matrix[road].indices for road in range(num_roads)] for matrix in reach]
 
 
-def ablate_edges(edge_index, num_roads, mode, seed):
-    """`permuted` relabels nodes (same edges, wrong roads); `none` drops every edge."""
+def proximity_edges(points, k):
+    """Each road linked both ways to its `k` nearest by midpoint; geography, not connectivity."""
+    near = cKDTree(points).query(points, k + 1)[1]
+    road = np.arange(len(points))[:, None]
+    other = near != road  # a twin at the same midpoint may be listed before the road itself
+    src, dst = np.broadcast_to(road, near.shape)[other], near[other]
+    arcs = np.unique(np.concatenate([np.stack([src, dst]), np.stack([dst, src])], axis=1), axis=1)
+    return torch.from_numpy(arcs).long()
+
+
+def message_edges(mode, seed, edge_index, directed, points, k):
+    """The graph a model passes messages over. Exposure, injection and targets always use
+    the road graph. `permuted` relabels nodes (same edges, wrong roads), `none` drops
+    every edge, `upstream` reverses `downstream` so a road hears from where its traffic goes."""
     if mode == "real":
         return edge_index
     if mode == "none":
-        return torch.zeros((2, 0), dtype=edge_index.dtype)
-    relabel = torch.from_numpy(np.random.default_rng(seed).permutation(num_roads))
-    return relabel.to(edge_index.dtype)[edge_index]
+        return edge_index[:, :0]
+    if mode == "permuted":
+        relabel = torch.from_numpy(np.random.default_rng(seed).permutation(len(points)))
+        return relabel.to(edge_index.dtype)[edge_index]
+    if mode == "proximity":
+        return proximity_edges(points, k)
+    return {"downstream": directed, "upstream": directed.flip(0)}[mode]

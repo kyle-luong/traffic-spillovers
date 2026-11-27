@@ -27,7 +27,7 @@ CRASH_COLUMNS = (
     "crash_record_id,crash_date,crash_type,damage,street_no,"
     "street_direction,street_name,latitude,longitude"
 )
-TABLES = ("speeds", "crashes", "segments", "edges")
+TABLES = ("speeds", "crashes", "segments", "edges", "directed_edges")
 
 
 def _get(url, destination):
@@ -252,7 +252,7 @@ def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
     node = ids.reshape(rows, cols)
     links = [(node[r, c], node[r, c + 1]) for r in range(rows) for c in range(cols - 1)]
     links += [(node[r, c], node[r + 1, c]) for r in range(rows - 1) for c in range(cols)]
-    edges = pd.DataFrame(links, columns=["src", "dst"]).astype("int64")
+    edges = pd.DataFrame(links, columns=["src", "dst"]).astype("int64")  # eastward and southward
 
     times = pd.date_range("2025-01-06", periods=days * 144, freq=FREQ)
     hour = np.asarray(times.hour) + np.asarray(times.minute) / 60
@@ -293,6 +293,7 @@ def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
                 "crash_record_id": [f"MOCK{i:05d}" for i in range(crashes)],
                 "crash_time": times[crash_bin],
                 "segment_id": ids[crash_road],
+                "distance_m": np.linspace(0.0, 50.0, crashes),
             }
         ).sort_values("crash_time", ignore_index=True),
         "segments": pd.DataFrame(
@@ -301,7 +302,10 @@ def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0):
                 "length_m": np.linspace(120.0, 400.0, ids.size).astype("float32"),
                 "degree": np.array([len(neighbours[i]) for i in range(ids.size)], dtype="int64"),
                 "betweenness": np.linspace(0.0, 0.2, ids.size),
+                "x_m": np.tile(np.arange(cols), rows) * 400.0,
+                "y_m": np.repeat(np.arange(rows), cols) * 400.0,
             }
         ),
         "edges": edges,
+        "directed_edges": edges,
     }
