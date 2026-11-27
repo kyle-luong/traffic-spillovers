@@ -106,13 +106,13 @@ def treated_windows(reference, values, events, truth):
     return data
 
 
-def matched_controls(reference, events, truth, fitted, controls, seed, stats, nearest):
+def matched_controls(reference, events, truth, fitted, controls, seed, stats, scales=None):
     """Untreated control origins for every disruption road, never a fitted cell: a seeded
-    random draw among the eligible, or with `nearest` those closest on the road's pre-event
-    level and trend (the real-crash rule). `stats` must come from the untreated series."""
+    random draw among the eligible, or with `scales` those closest on the road's pre-event
+    level and trend (the real-crash rule). `stats` come from the untreated series and
+    `scales` from its training period."""
     eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
-    spread = [max(float(np.nanstd(stat)), 1e-6) for stat in stats]
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))
     pairs = []
     wanted = truth[["event_id", "road"]].drop_duplicates()
@@ -121,8 +121,8 @@ def matched_controls(reference, events, truth, fitted, controls, seed, stats, ne
         candidates = eligible(origin, road)
         if not len(candidates):
             continue
-        if nearest:
-            drawn = nearest_pre_event(candidates, origin, road, stats, spread, controls)
+        if scales:
+            drawn = nearest_pre_event(candidates, origin, road, stats, scales, controls)
         else:
             drawn = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
         pairs += [

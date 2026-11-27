@@ -5,12 +5,12 @@ import copy
 
 import numpy as np
 import pandas as pd
+from pandas.util import hash_pandas_object
 
 from traffic_spillovers.data import BIN_MINUTES
-from traffic_spillovers.events import WEEK_SLOTS, crash_index, pre_event_stats
+from traffic_spillovers.events import crash_index, pre_event_stats
 from traffic_spillovers.graph import hop_rings, neighbourhood
 
-BALANCE_FEATURES = ("length_m", "degree", "betweenness")
 CELL = ["scenario", "seed", "event_id", "road", "minutes"]
 
 
@@ -151,7 +151,7 @@ def summarise(did, by=("hop", "minutes")):
         half = 1.96 * float(group["did"].sem()) if len(group) > 1 else float("nan")
         rows.append(
             {
-                **{name: int(value) for name, value in zip(by, key, strict=True)},
+                **dict(zip(by, key, strict=True)),
                 "events": int(len(group)),
                 "effect": round(mean, 3),
                 "low": round(mean - half, 3) if np.isfinite(half) else None,
@@ -166,10 +166,11 @@ def summarise(did, by=("hop", "minutes")):
 def interval_sensitivity(did, events, draws, seed):
     """`summarise`'s nominal intervals (block `event`) beside percentile intervals from
     resampling whole blocks of events: every crash on one crash road, or every crash in
-    one seven-day block of the grid. Rows without `minutes` are the whole hour. This
-    widens intervals for repeated-road or shared-week dependence; it identifies nothing."""
+    one calendar week. Rows without `minutes` are the whole hour. The two are separate
+    sensitivities to repeated-road and to shared-week dependence, not a joint two-way
+    clustering, and neither identifies anything."""
     crash = events.set_index("event_id")
-    blocks = {"road": crash["road"], "week": crash["origin"] // WEEK_SLOTS}
+    blocks = {"road": crash["road"], "week": crash["crash_time"].dt.to_period("W")}
     rng = np.random.default_rng(seed)
     frames = []
     for by in (["hop"], ["hop", "minutes"]):
@@ -198,34 +199,6 @@ def interval_sensitivity(did, events, draws, seed):
     return table[["hop", "minutes", "block", "blocks", "effect", "low", "high"]]
 
 
-def effect_duration(summary):
-    """Per hop: steps whose interval lies below zero, and whether the last step still does."""
-    rows = []
-    for hop, group in summary.groupby("hop"):
-        negative = group.loc[pd.to_numeric(group["high"], errors="coerce") < 0, "minutes"]
-        last = int(negative.max()) if len(negative) else None
-        rows.append(
-            {
-                "hop": int(hop),
-                "steps_negative": int(len(negative)),
-                "last_negative_minutes": last,
-                "censored": last is not None and last == int(group["minutes"].max()),
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def against_placebo(effect, placebo):
-    """`placebo_share = |placebo| / |effect|`: a ratio, not a probability; inf at a zero effect."""
-    merged = effect.merge(
-        placebo[["hop", "minutes", "effect"]].rename(columns={"effect": "placebo"}),
-        on=["hop", "minutes"],
-    )
-    with np.errstate(divide="ignore", invalid="ignore"):
-        merged["placebo_share"] = (merged["placebo"].abs() / merged["effect"].abs()).round(2)
-    return merged[["hop", "minutes", "effect", "low", "high", "placebo", "placebo_share", "events"]]
-
-
 def fixed_cohort(did):
     """Events observed at every (hop, step), so a distance profile is read on one event set."""
     wanted = did.groupby(["hop", "minutes"]).ngroups
@@ -236,50 +209,39 @@ def fixed_cohort(did):
 
 
 def pre_trends(reference, events, controls, edge_index, hops, leads):
-    """Placebo DiD on the `leads` bins before each event, from a shortened history."""
+    """Placebo DiD cells on the `leads` bins before each event, from a shortened history."""
     shifted = copy.copy(reference)
     shifted.history, shifted.horizon = reference.history - leads, leads
     stats = pre_event_stats(reference.values.numpy(), shifted.history)
-    did, _, _ = event_study(
+    return event_study(
         shifted,
         events.assign(origin=events["origin"] - leads),
         controls.assign(origin=controls["origin"] - leads),
         edge_index,
         hops,
         stats,
-    )
-    return summarise(did)
+    )[0]
 
 
-def covariate_balance(reference, events, controls, segments, segment_ids, stats):
-    """Arm differences on the crash road, controls averaged within event first; read `gap`
-    in mph against the effect rather than `std_diff` against 0.1."""
-    static = segments.set_index("segment_id").reindex(segment_ids)
-    level, trend = stats
+def pre_event_balance(events, controls, stats):
+    """Per event: the crash road's pre-event level and trend, and its controls' means. The
+    controls are the same road at other times, so static road attributes cannot differ."""
+    frames = []
+    for arm, frame in (("crash", events), ("control", controls)):
+        at = (frame["origin"].to_numpy(), frame["road"].to_numpy())
+        described = pd.DataFrame(
+            {"event_id": frame["event_id"], "pre_level": stats[0][at], "pre_trend": stats[1][at]}
+        )
+        frames.append(described.groupby("event_id").mean().add_suffix(f"_{arm}"))
+    return frames[0].join(frames[1]).reset_index()
 
-    def describe(frame):
-        rows = []
-        for event_id, road, origin in zip(
-            frame["event_id"], frame["road"], frame["origin"], strict=True
-        ):
-            row = {
-                "event_id": event_id,
-                "pre_level": float(level[origin, road]),
-                "pre_trend": float(trend[origin, road]),
-            }
-            for name in BALANCE_FEATURES:
-                row[name] = (
-                    float(static[name].iloc[int(road)]) if name in static.columns else np.nan
-                )
-            rows.append(row)
-        return pd.DataFrame(rows).groupby("event_id", as_index=False).mean(numeric_only=True)
 
-    crash, control = describe(events), describe(controls)
+def covariate_balance(balance):
+    """Arm differences over events; read `gap` in mph against the effect, not `std_diff`
+    against 0.1."""
     rows = []
-    for name in ["pre_level", "pre_trend", *BALANCE_FEATURES]:
-        a, b = crash[name].dropna(), control[name].dropna()
-        if not a.size or not b.size:
-            continue
+    for name in ("pre_level", "pre_trend"):
+        a, b = balance[f"{name}_crash"].dropna(), balance[f"{name}_control"].dropna()
         pooled = np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
         rows.append(
             {
@@ -346,10 +308,12 @@ def recovery(cells, by):
     """Effect recovery per `by` group, which must hold one scenario and seed so an event is
     one event. `_cell` columns weight every cell equally; `_event` columns average within
     an event first, so an event with many ring roads counts once. `slope` regresses the
-    estimate on the truth over cells: 1 is calibrated, 0 ignores the realised size."""
+    estimate on the truth over cells: 1 is calibrated, 0 ignores the realised size.
+    `keys` signs the exact cells, so two rows are comparable only when it agrees."""
     error = cells["estimated_effect"] - cells["true_effect"]
     cells = cells.assign(error=error, absolute=error.abs(), square=error**2)
     columns = ["true_effect", "estimated_effect", "error", "absolute"]
+    signed = [*CELL, "origin"]
     events = cells.groupby([*by, "event_id"], observed=True)[columns].mean()
     rows = []
     for key, frame in cells.groupby(by, observed=True):
@@ -362,6 +326,7 @@ def recovery(cells, by):
                 **dict(zip(by, key, strict=True)),
                 "cells": len(frame),
                 "events": len(event),
+                "keys": f"k{int(hash_pandas_object(frame[signed], index=False).sum()):016x}",
                 "true_event": round(float(event["true_effect"].mean()), 3),
                 "estimated_event": round(float(event["estimated_effect"].mean()), 3),
                 "bias_event": round(bias, 3),

@@ -27,7 +27,7 @@ MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to n
 CORRIDOR_M = 40
 SUPPORT = 0.6
 GRAPH_FEATURES = ("degree", "betweenness")  # graph-derived, so an ablation leaves them stale
-U_TURN_DEGREES = 150  # a sharper reversal between two OSM edges is not a through movement
+U_TURN_DEGREES = 150  # segments whose headings differ by more run opposite ways
 
 
 def _street(name):
@@ -110,6 +110,36 @@ def match_roads(segments_json, projected, keep):
     return pd.DataFrame(matches), midpoints
 
 
+def identity_mismatches(
+    reported, segment_ids, segments_json=DATA / "chicago-traffic-segments.json"
+):
+    """Study segments an archive describes differently from the committed reference, by
+    street, direction, cross streets or an endpoint more than about ten metres away. An
+    id that came to denote another road must not be joined to this graph's node."""
+    fields = {
+        "street": "street",
+        "direction": "_direction",
+        "from_street": "_fromst",
+        "to_street": "_tost",
+        "start_longitude": "start_lon",
+        "start_latitude": "_lif_lat",
+        "end_longitude": "_lit_lon",
+        "end_latitude": "_lit_lat",
+    }
+    reference = pd.DataFrame(json.loads(Path(segments_json).read_text()))
+    reference = reference.assign(segment_id=reference["segmentid"].astype(int))
+    both = reported.drop_duplicates().merge(reference, on="segment_id", suffixes=("", "_reference"))
+    both = both[both["segment_id"].isin(segment_ids)]
+    differs = pd.Series(False, index=both.index)
+    for field, name in fields.items():
+        ours = both[name if name != field else f"{field}_reference"]
+        if field.endswith("tude"):
+            differs |= (both[field] - ours.astype(float)).abs() > 1e-4
+        else:
+            differs |= both[field].str.strip().str.lower() != ours.str.strip().str.lower()
+    return np.sort(both.loc[differs, "segment_id"].unique())
+
+
 def match_crashes(crashes, projected, roads):
     """Each crash's segment or why it has none; nearest edge on the full network, so a
     crash on an unmonitored street is never snapped to a monitored one."""
@@ -169,19 +199,21 @@ def segment_graph(roads):
 
 def directed_transitions(roads):
     """Segment A -> B when a matched OSM edge of A ends at the junction a matched edge of B
-    leaves, U-turns excluded. The frozen network carries no turn restrictions, so this
+    leaves, unless B runs back the way A came: a U-turn, however the junction's short
+    connecting edges are drawn. The frozen network carries no turn restrictions, so this
     approximates feasible downstream connectivity rather than legal movements."""
-    leaving = defaultdict(list)
+    heading = roads.groupby("segment_id")[["dx", "dy"]].sum()
+    heading = heading.div(np.hypot(heading["dx"], heading["dy"]), axis=0)
+    leaving = defaultdict(set)
     for row in roads.itertuples():
-        leaving[int(row.edge_u)].append(row)
+        leaving[int(row.edge_u)].add(int(row.segment_id))
     limit = np.cos(np.radians(U_TURN_DEGREES))
     pairs = set()
-    for arriving in roads.itertuples():
-        for departing in leaving[int(arriving.edge_v)]:
-            scale = np.hypot(arriving.dx, arriving.dy) * np.hypot(departing.dx, departing.dy)
-            turn = arriving.dx * departing.dx + arriving.dy * departing.dy
-            if arriving.segment_id != departing.segment_id and scale and turn / scale > limit:
-                pairs.add((int(arriving.segment_id), int(departing.segment_id)))
+    for row in roads.itertuples():
+        arriving = int(row.segment_id)
+        for departing in leaving[int(row.edge_v)] - {arriving}:
+            if heading.loc[arriving] @ heading.loc[departing] > limit:
+                pairs.add((arriving, departing))
     return pd.DataFrame(sorted(pairs), columns=["src", "dst"])
 
 
