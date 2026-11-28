@@ -7,7 +7,27 @@ arterial speeds. Forecasters train on the recent archive alone or with the
 2018-2023 archive added, and are always scored on known effects injected into
 the same held-out recent windows, on the road graph and on controlled
 perturbations of it. The settings and the arm matrix live in
-`traffic_spillovers/experiments.py`; `run.py stages` lists every stage.
+`traffic_spillovers/experiments.py`.
+
+## Study
+
+| Stage | Arms | What it answers |
+| --- | --- | --- |
+| `forecast` | 12 GPU | MLP, GCN, GRU and GRU-GCN at three seeds. The MLP and GRU are the GCN and GRU-GCN on the empty graph, where a GCN layer is a linear map |
+| `baselines` | 2 CPU | persistence and the historical mean, no training |
+| `topology` | 15 GPU | ten relabellings of the road graph at one seed, the proximity graph at three, downstream and upstream at one |
+| `expansion` | 6 GPU | GRU and GCN with 2018-2023 added to training, at the fixed epoch limit |
+| `equal-updates` | 12 GPU | the same pair, recent-only and expanded, at one shared number of updates |
+| `treatment` | 6 GPU | exposure-conditioned heads on the road and empty graphs |
+| `event` | 5 CPU | the matched event study, with a held-out pre-event placebo, random controls, controls within eight weeks, and zero speeds removed |
+
+Every GPU arm fits one model, 51 in all, and none fits a model another arm
+already fits. The GCN arms of `forecast` serve as the road and self-only arms
+of `topology` and as the residual baseline of `treatment`. All learned models
+read speeds, their mask, time of day and week, and segment length, and nothing
+derived from the road graph. Every condition is normalised with the recent
+training period's crash-free cells, so recent-only and expanded training differ
+in their training windows alone.
 
 ## Install
 
@@ -48,7 +68,7 @@ On Rivanna, from a clean commit:
 ```bash
 export CHICAGO_DATA_APP_TOKEN=...   # optional but recommended
 bash hpc/submit.sh --preflight      # preparation, the event study, one recent and one expanded GPU arm
-bash hpc/submit.sh --resume         # every arm that has no .done marker yet
+bash hpc/submit.sh --resume         # every arm not complete
 squeue --me                         # progress; logs are in OUT_DIR/logs
 # wall time and peak memory once jobs finish; MaxRSS is on each job's .batch line
 sacct -S now-14days -o JobID%22,JobName%22,State,Elapsed,MaxRSS | grep -A1 spill-
@@ -60,16 +80,21 @@ tracked source is archived into `OUT_DIR/src` with its own environment, and
 every job runs from there. Preparation runs first and every other arm depends
 only on it.
 
-The preflight queues five jobs and nothing else. They run at full size, so
-their logs and `sacct` give the time, memory, updates and epoch times the rest
-of the matrix will need. `--resume` then queues the remaining arms and reuses
-the finished ones. `bash hpc/submit.sh` without a flag queues everything at
-once into a new `OUT_DIR`.
+The preflight queues five jobs and nothing else: preparation, the matched event
+study, the GRU-GCN (the costliest recent-only fit), the expanded GRU (the
+costliest expanded fit) and the report. They run at full size, so their logs
+and `sacct` give the time, memory, updates and epoch times the rest of the
+matrix will need. `--resume` then queues the remaining arms. `bash
+hpc/submit.sh` without a flag queues everything at once into a new `OUT_DIR`.
 
-The report runs last. `OUT_DIR/paper/result_index.csv` marks the study and each
-stage, table and figure `ready`, `partial` or `missing`, so a preflight report
-reads as partial. Arms from two revisions or two preparations are listed as
-`incompatible` and nothing is built from them.
+An arm is complete when it has its marker and a summary written at this
+revision on this preparation, and every file the summary lists holds the rows
+it recorded. `--resume` and the report use this one check
+(`python run.py pending --out OUT_DIR` prints its verdict), so an arm the
+report rejects is always resubmitted. The report runs last and swaps in whole,
+or not at all. `OUT_DIR/paper/result_index.csv` marks the study and each stage,
+table and figure `ready`, `partial` or `missing`, so a preflight report reads as
+partial.
 
 Locally, one arm at a time:
 
@@ -90,10 +115,14 @@ periods, so nothing here measures forecasting within an older era.
 
 The event study matches every crash to controls from its own era and reports
 each era apart. It replicates associations across traffic regimes and does not
-identify causal spillovers on its own.
+identify causal spillovers on its own. Where pre-event placebo differences are
+as large as the neighbouring roads' post-event estimates, the neighbouring
+estimates are not distinguishable from the matching's own error.
 
 Each graph arm answers its own question. Self-only removes message passing.
-Ten relabellings keep the structure and assign it to the wrong roads. Proximity
+Ten relabellings keep the structure and assign it to the wrong roads; their
+spread is over graph draws at one training seed and is reported apart from the
+spread over seeds, and ten draws cannot support a 5% permutation test. Proximity
 links geographic neighbours with no regard to connectivity. Downstream against
 upstream reverses direction on one set of arcs. The directed graphs hold under
 a third of the undirected graph's arcs, so directed against undirected is not a
@@ -102,7 +131,10 @@ edge of A ends where one of B begins and the turn is under 150 degrees. The
 frozen network has no turn restrictions, so these are feasible transitions and
 not legal movements.
 
-Injected effects are a controlled benchmark and not a traffic simulation. A raw
+The exposure heads learn from crash-affected outcomes too and the residual
+GCN from crash-free ones only, so comparing them compares estimators and their
+supervision, not graphs. Injected effects are a controlled benchmark and not a
+traffic simulation. A raw
 residual's effect error equals the forecast error on the same cells. B0, B1 and
 B2 place the same events, so a residual estimator scores the same on all three
 and they count as one result. B1 is the test of effects reported where none

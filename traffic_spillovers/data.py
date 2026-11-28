@@ -133,6 +133,24 @@ def fetch_identity(start, end, data_dir):
     return pd.read_csv(path)
 
 
+def install(staged, destination):
+    """Move a finished `staged` directory to `destination`; if the move fails, whatever
+    was there before stays, and it is deleted only once the new one is in place."""
+    previous = destination.with_name(destination.name + ".previous")
+    if previous.exists() and not destination.exists():  # an earlier install was killed midway
+        previous.rename(destination)
+    shutil.rmtree(previous, ignore_errors=True)
+    if destination.exists():
+        destination.rename(previous)
+    try:
+        staged.rename(destination)
+    except OSError:
+        if previous.exists():
+            previous.rename(destination)
+        raise
+    shutil.rmtree(previous, ignore_errors=True)
+
+
 def _timestamps(values):
     parsed = pd.to_datetime(values, format="%m/%d/%Y %I:%M:%S %p", errors="coerce")
     missing = parsed.isna()
@@ -211,9 +229,7 @@ def csv_to_parquet(sources, destination, kind, window):
             "parquet_files": len(list(staged.rglob("*.parquet"))),
         }
         (staged / "_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        if destination.exists():
-            destination.rename(Path(tmp) / "previous")
-        staged.rename(destination)
+        install(staged, destination)
     return manifest
 
 
@@ -244,6 +260,7 @@ def ensure_datasets(eras, crash_window, data_dir):
     wanted["crashes"] = ("crashes", crash_window)
     manifests = {}
     for name, (kind, window) in wanted.items():
+        print(f"{name}: {len(partitions(kind, *window)[1]):,} requests and as many counts")
         destination = data_dir / "parquet" / name
         try:
             manifests[name] = dataset_manifest(destination, kind, window)
@@ -280,18 +297,17 @@ def load_tables(path, eras, prefixes=("speeds",)):
     return {name: pd.read_parquet(Path(path) / f"{name}.parquet") for name in names}
 
 
-def align_grid(rows, segment_ids):
-    """Speeds and bus counts as `[bins, roads]` frames on a gap-free 10-minute grid of the
-    source's Chicago local time, NaN where nothing was reported, and what the source
-    repeated on the study's roads. A cell is the mean of its estimates, so row order cannot
-    matter and a record without an estimate (-1 at the source) never dilutes one. The hour
-    skipped each spring is simply unreported; the source carries no second copy of the
-    hour repeated each autumn."""
-    when = rows["timestamp"].dt.floor(FREQ)
-    times = pd.date_range(when.min(), when.max(), freq=FREQ)
+def align_grid(rows, segment_ids, window):
+    """Speeds and bus counts as `[bins, roads]` frames on the 10-minute grid of the era's
+    `[start, end)` in the source's Chicago local time, NaN where nothing was reported, and
+    what the source repeated on the study's roads. A cell is the mean of its estimates, so
+    row order cannot matter and a record without an estimate (-1 at the source) never
+    dilutes one. The hour skipped each spring is simply unreported; the source carries no
+    second copy of the hour repeated each autumn."""
+    times = pd.date_range(*window, freq=FREQ, inclusive="left")
     road = np.minimum(np.searchsorted(segment_ids, rows["segment_id"]), len(segment_ids) - 1)
     known = segment_ids[road] == rows["segment_id"].to_numpy()
-    bins = ((when - times[0]) // pd.Timedelta(FREQ)).to_numpy()
+    bins = ((rows["timestamp"].dt.floor(FREQ) - times[0]) // pd.Timedelta(FREQ)).to_numpy()
     cell = (bins * len(segment_ids) + road)[known]
     size = len(times) * len(segment_ids)
     speed, buses = (rows[column].to_numpy("float64")[known] for column in ("speed", "bus_count"))
@@ -302,7 +318,10 @@ def align_grid(rows, segment_ids):
     squares = np.bincount(cell[valid], weights=speed[valid] ** 2, minlength=size)
     again = rows.iloc[np.flatnonzero(known)[records[cell] > 1]]
     repeats = {
-        "records_repeated_exactly": int(again.duplicated(["timestamp", "segment_id"]).sum()),
+        "records_repeating_a_timestamp_and_segment": int(
+            again.duplicated(["timestamp", "segment_id"]).sum()
+        ),
+        "records_repeated_in_full": int(again.duplicated().sum()),
         "cells_with_two_records": int((records > 1).sum()),
         "cells_with_two_estimates": int((estimates > 1).sum()),
         "cells_with_two_without_estimate": int((records - estimates > 1).sum()),
@@ -422,8 +441,6 @@ def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0, extra_eras=()):
             {
                 "segment_id": ids,
                 "length_m": np.linspace(120.0, 400.0, ids.size).astype("float32"),
-                "degree": np.array([len(neighbours[i]) for i in range(ids.size)], dtype="int64"),
-                "betweenness": np.linspace(0.0, 0.2, ids.size),
                 "x_m": np.tile(np.arange(cols), rows) * 400.0,
                 "y_m": np.repeat(np.arange(rows), cols) * 400.0,
             }

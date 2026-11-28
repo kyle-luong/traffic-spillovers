@@ -26,7 +26,6 @@ MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to n
 # are within 45 degrees, and 60% of five sample points lie inside a 40 m corridor.
 CORRIDOR_M = 40
 SUPPORT = 0.6
-GRAPH_FEATURES = ("degree", "betweenness")  # graph-derived, so an ablation leaves them stale
 U_TURN_DEGREES = 150  # segments whose headings differ by more run opposite ways
 
 
@@ -179,7 +178,7 @@ def match_crashes(crashes, projected, roads):
 
 
 def segment_graph(roads):
-    """Segments linked when their OSM edges share a junction, weighted by mean length."""
+    """Segments linked when their OSM edges share a junction, with their total length."""
     length = defaultdict(float)
     touching = defaultdict(set)
     for row in roads.itertuples():
@@ -191,9 +190,7 @@ def segment_graph(roads):
     for segment, metres in length.items():
         graph.add_node(segment, length_m=metres)
     for segments in touching.values():
-        for a, b in combinations(sorted(segments), 2):
-            if not graph.has_edge(a, b):
-                graph.add_edge(a, b, weight=max((length[a] + length[b]) / 2, 1.0))
+        graph.add_edges_from(combinations(sorted(segments), 2))
     return graph
 
 
@@ -219,11 +216,6 @@ def directed_transitions(roads):
 
 
 def segment_tables(graph):
-    nx.set_node_attributes(graph, dict(graph.degree()), "degree")
-    # Weighted betweenness depends on exact weight ties and moves at the 1e-2 level
-    # between builds that sum segment lengths in a different order.
-    betweenness = nx.betweenness_centrality(graph, weight="weight", normalized=True)
-    nx.set_node_attributes(graph, betweenness, "betweenness")
     segments = pd.DataFrame.from_dict(dict(graph.nodes(data=True)), orient="index")
     segments.index.name = "segment_id"
     segments = segments.reset_index().sort_values("segment_id", ignore_index=True)

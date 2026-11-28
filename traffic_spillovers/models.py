@@ -1,5 +1,6 @@
-"""Forecasters, training loop, metrics, per-cell residuals. `mlp`/`gcn` and `tgru`/`stgcn`
-differ only in edges, so those pairs isolate the graph."""
+"""Forecasters, training loop, metrics, per-cell residuals. Every learned model passes
+messages with GCN layers; on the empty graph a layer is a plain linear map, so `gcn` and
+`stgcn` there are the MLP and GRU baselines and differ from the graph models in edges only."""
 
 import itertools
 import time
@@ -9,7 +10,7 @@ import pandas as pd
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
-from torch_geometric.nn import GCNConv, SAGEConv
+from torch_geometric.nn import GCNConv
 
 from traffic_spillovers.data import BIN_MINUTES
 from traffic_spillovers.events import EXPOSURES, WEEK_SLOTS
@@ -38,13 +39,6 @@ def masked_error(pred, y, mask):
 def masked_loss(pred, y, mask):
     count = mask.sum()
     return masked_error(pred, y, mask).abs().sum() / count if count else (pred * 0).sum()
-
-
-def balanced_loss(pred, y, mask, exposure):
-    """Each exposure state present in the batch weighs the same, however rare its cells."""
-    error = masked_error(pred, y, mask).abs()
-    states = [mask & (exposure == state) for state in range(len(EXPOSURES))]
-    return torch.stack([error[cells].mean() for cells in states if cells.any()]).mean()
 
 
 def last_observed(x, x_mask):
@@ -90,16 +84,11 @@ class HistoricalMean:
         return self.table[self.slot[bins]]
 
 
-class _NoGraph(nn.Linear):
-    def forward(self, x, edge_index=None):
-        return super().forward(x)
-
-
 class Forecaster(nn.Module):
-    def __init__(self, data, conv):
+    def __init__(self, data):
         super().__init__()
         self.encoder = nn.Linear(data.history * (data.num_features + 1), HIDDEN)
-        self.layers = nn.ModuleList(conv(HIDDEN, HIDDEN) for _ in range(LAYERS))
+        self.layers = nn.ModuleList(GCNConv(HIDDEN, HIDDEN) for _ in range(LAYERS))
         self.dropout = nn.Dropout(DROPOUT)
         self.head = nn.Linear(HIDDEN, data.horizon)
 
@@ -116,11 +105,11 @@ class Forecaster(nn.Module):
 
 
 class SpatioTemporal(nn.Module):
-    def __init__(self, data, conv):
+    def __init__(self, data):
         super().__init__()
         self.encoder = nn.Linear(data.num_features + 1, HIDDEN)
         self.gru = nn.GRU(HIDDEN, HIDDEN, batch_first=True)
-        self.layers = nn.ModuleList(conv(HIDDEN, HIDDEN) for _ in range(LAYERS))
+        self.layers = nn.ModuleList(GCNConv(HIDDEN, HIDDEN) for _ in range(LAYERS))
         self.dropout = nn.Dropout(DROPOUT)
         self.head = nn.Linear(HIDDEN, data.horizon)
 
@@ -140,8 +129,8 @@ class TreatmentAware(Forecaster):
     """One head per exposure state; only the factual head is supervised, so a difference
     between heads is a model contrast, not an effect."""
 
-    def __init__(self, data, conv):
-        super().__init__(data, conv)
+    def __init__(self, data):
+        super().__init__(data)
         self.head = nn.Linear(HIDDEN, len(EXPOSURES) * data.horizon)
 
     def outcomes(self, x, x_mask, edge_index):
@@ -152,21 +141,13 @@ class TreatmentAware(Forecaster):
         return self.outcomes(x, x_mask, edge_index).gather(1, exposure.unsqueeze(1)).squeeze(1)
 
 
-BASELINES = {"persistence": Persistence, "historical_mean": HistoricalMean}
-CONVS = {"mlp": _NoGraph, "gcn": GCNConv, "sage": SAGEConv}
-TEMPORAL = {"tgru": _NoGraph, "stgcn": GCNConv}
-TREATMENT = {"treatment_mlp": _NoGraph, "treatment_gcn": GCNConv}
-MODELS = (*BASELINES, *CONVS, *TEMPORAL)  # the seven of the forecast table
-
-
-def build_model(name, data):
-    if name in BASELINES:
-        return BASELINES[name](data)
-    if name in CONVS:
-        return Forecaster(data, CONVS[name])
-    if name in TEMPORAL:
-        return SpatioTemporal(data, TEMPORAL[name])
-    return TreatmentAware(data, TREATMENT[name])
+MODELS = {
+    "persistence": Persistence,
+    "historical_mean": HistoricalMean,
+    "gcn": Forecaster,
+    "stgcn": SpatioTemporal,
+    "treatment": TreatmentAware,
+}
 
 
 def predict(model, batch, edge_index):
@@ -177,13 +158,13 @@ def predict(model, batch, edge_index):
     return model.predict(batch)
 
 
-def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=False, steps=None):
+def fit(model, sets, edge_index, epochs, patience, device, steps=None):
     """The model at its best validation epoch, and what training it took. An epoch is one
     shuffled pass and training stops after `patience` epochs without improvement. With
     `steps`, an epoch is instead exactly that many minibatches drawn by cycling the
     shuffled windows, reshuffled every pass, and none is skipped: two training sets of
     any size then get the same number of optimiser updates."""
-    record = {"epochs": 0, "updates": 0, "examples": 0}
+    record = {"epochs": 0, "best_epoch": 0, "updates": 0, "examples": 0}
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"]), record
     where = torch.device(device)
@@ -192,7 +173,7 @@ def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=Fals
     loader = DataLoader(sets["train"], batch_size=BATCH, shuffle=True)
     cycled = itertools.chain.from_iterable(itertools.repeat(loader))
     optimiser = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    best, best_epoch, state = float("inf"), 0, None
+    best, state = float("inf"), None
     started = time.time()
     for epoch in range(1, epochs + 1):
         model.train()
@@ -200,11 +181,7 @@ def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=Fals
             record["updates"] += 1
             record["examples"] += len(batch["origin"])
             batch = on_device(batch, where)
-            scored = (predict(model, batch, edge_index), batch["y"], batch["y_mask"])
-            if balance_exposure:
-                loss = balanced_loss(*scored, batch["exposure"])
-            else:
-                loss = masked_loss(*scored)
+            loss = masked_loss(predict(model, batch, edge_index), batch["y"], batch["y_mask"])
             optimiser.zero_grad(set_to_none=True)
             loss.backward()
             optimiser.step()
@@ -213,9 +190,9 @@ def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=Fals
         spent = f"{record['updates']:,} updates, {time.time() - started:.0f} s"
         print(f"  epoch {epoch:3d}  val MAE {val:6.3f} mph  {spent}", flush=True)
         if val < best - 1e-5:
-            best, best_epoch = val, epoch
+            best, record["best_epoch"] = val, epoch
             state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        elif not steps and epoch - best_epoch >= patience:
+        elif not steps and epoch - record["best_epoch"] >= patience:
             break
     if where.type == "cuda":
         print(f"  peak GPU memory {torch.cuda.max_memory_allocated(where) / 2**30:.2f} GiB")

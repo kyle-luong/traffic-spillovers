@@ -1,7 +1,9 @@
 """Coverage, graph and support audits, the paired tables, the figures and the result index."""
 
+import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import matplotlib
@@ -12,7 +14,7 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from traffic_spillovers import causal
-from traffic_spillovers.data import BIN_MINUTES
+from traffic_spillovers.data import BIN_MINUTES, install
 from traffic_spillovers.events import EXPOSURES, crash_index
 from traffic_spillovers.graph import neighbourhood
 
@@ -22,27 +24,34 @@ import matplotlib.pyplot as plt  # noqa: E402
 COLOURS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")
 MARKERS = ("o", "s", "^", "D", "v")
 GREY = "#8a8984"
-#: what an arm must have written to count as done
+#: what an arm must have written to count as done, beside `summary.json`
 FILES = {
-    "prepare": ("summary.json", "source_audit.csv", "coverage_funnel.csv", "graph_audit.csv"),
-    "forecast": ("summary.json", "results.csv", "effect_recovery.csv", "cells.parquet"),
-    "event": ("summary.json", "effect_by_hop.csv", "effect_by_era.csv", "effect_uncertainty.csv"),
+    "prepare": ("source_audit.csv", "era_audit.csv", "coverage_funnel.csv", "graph_audit.csv"),
+    "forecast": ("results.csv", "cells.parquet", "effect_recovery.csv", "synthetic_audit.csv"),
+    "event": (
+        "effect_by_hop.csv",
+        "effect_by_era.csv",
+        "effect_uncertainty.csv",
+        "effect_after_first_bin.csv",
+        "effect_within_25m.csv",
+        "effect_fixed_cohort.csv",
+        "pre_trends.csv",
+        "pre_trajectory.csv",
+    ),
 }
 #: the stages each paired table and figure is built from
 EXPANSION = ("forecast", "expansion", "equal-updates")
-GRAPHS = ("graph-ablation", "relabelling", "topology", "expanded-graphs")
-HEADS = ("treatment", "treatment-balanced", "expanded-treatment")
+GRAPHS = ("forecast", "topology")
+HEADS = ("forecast", "treatment")
 CARRIED = (
     "seed",
     "graph_ablation",
     "graph_seed",
     "equal_updates",
     "random_controls",
-    "match_hops",
-    "match_target",
     "holdout_pretrend",
     "control_weeks",
-    "crash_distance_m",
+    "drop_zero_speed",
 )
 #: what paired arms are compared on, all MAE in mph on the cells an arm's estimators share
 METRICS = (
@@ -53,6 +62,46 @@ METRICS = (
     "corrected_mae_hop1",
     "corrected_mae_hop2",
 )
+
+
+def code_version():
+    """`REVISION` beside `run.py` in a submitted snapshot, else the checkout's."""
+    revision = Path(__file__).resolve().parents[1] / "REVISION"
+    if revision.is_file():
+        return revision.read_text().strip()
+    describe = ["git", "describe", "--always", "--dirty"]
+    return subprocess.run(
+        describe, cwd=revision.parent, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def data_version(root):
+    """The digest of `provenance.json`, which lists every fetched file's rows and checksum."""
+    return hashlib.sha256((root / "provenance.json").read_bytes()).hexdigest()
+
+
+def rows_in(path):
+    if path.suffix == ".parquet":
+        return pq.read_metadata(path).num_rows
+    with path.open("rb") as handle:
+        return sum(1 for _ in handle) - 1  # less the header
+
+
+def complete(root, stage, task, stages):
+    """The one test of done, for the report and for resubmission alike: the arm's marker,
+    a summary written at this revision on this preparation, and every file it lists, the
+    required ones among them, present at the row count it recorded."""
+    action, _, arms = stages[stage]
+    folder = root / arms[task]["name"]
+    if not (root / ".done" / f"{stage}-{task}").is_file():
+        return False
+    try:
+        record = json.loads((folder / "summary.json").read_text())
+        same = (record["code"], record["data"]) == (code_version(), data_version(root))
+        found = {name: rows_in(folder / name) for name in record["rows"]}
+    except (OSError, ValueError, KeyError):  # missing, unreadable or another format
+        return False
+    return same and found == record["rows"] and set(FILES[action]) <= set(found)
 
 
 def graph_audit(graphs, num_roads):
@@ -232,10 +281,10 @@ def stacked(root, arms, name):
 
 
 def arm_metrics(recovery):
-    """One row per arm, model and scenario on the cells its estimators share: held-out
-    forecast error; `raw_*`, the forecaster's error on the effect cells, which is exactly
-    the raw residual's error; `corrected_*`, the matched-corrected effect error overall
-    and per ring. `keys` signs those cells."""
+    """One row per arm and scenario on the cells its estimators share: held-out forecast
+    error; `raw_*`, the forecaster's error on the effect cells, which is exactly the raw
+    residual's error; `corrected_*`, the matched-corrected effect error overall and per
+    ring. `keys` signs those cells."""
     keys = ["arm", "training", "equal_updates", "model", "graph_ablation", "graph_seed"]
     keys += ["seed", "scenario"]
     rows = recovery[
@@ -254,13 +303,16 @@ def arm_metrics(recovery):
     return table.merge(pooled[[*keys, "cells", "events", "keys", "bias_cell"]], on=keys)
 
 
-def paired(table, reference, on, name):
+def paired(table, reference, on, name, required):
     """Each row beside the `reference` row sharing `on`; `_vs_{name}` is the row minus it.
     A pair is refused unless both were scored on exactly the same cells: as many, with
-    the same signature."""
+    the same signature. With `required`, every row must have its pair."""
     other = table.loc[reference, [*on, "keys", "cells", *METRICS]]
     table = table.merge(other, on=on, how="left", suffixes=("", f"_{name}"), validate="m:1")
     keys, cells = table[f"keys_{name}"], table[f"cells_{name}"]
+    if required and keys.isna().any():
+        missing = table.loc[keys.isna(), "arm"].unique().tolist()
+        raise ValueError(f"{missing} have no {name} pair although every arm finished")
     if (keys.notna() & ((keys != table["keys"]) | (cells != table["cells"]))).any():
         raise ValueError(f"an arm and its {name} pair were scored on different cells")
     for metric in METRICS:
@@ -269,27 +321,24 @@ def paired(table, reference, on, name):
 
 
 def topology_summary(table):
-    """Per training condition, model, topology, scenario and metric. `sd_training` is the
-    spread over training seeds on one graph, averaged over graph draws; `sd_graph` the
-    spread over graph draws at one training seed, averaged over seeds, which only
-    relabellings have. The runs are crossed, not independent, so neither is a standard
-    error, and ten relabellings cannot reach a rank p-value under 1/11."""
+    """Per message-passing graph, scenario and metric. `sd_training` is the spread over
+    training seeds on one graph; `sd_graph` the spread over the ten relabellings at one
+    seed. Ten relabellings cannot reach a rank p-value under 1/11."""
     rows = []
-    by = ["training", "model", "graph_ablation", "scenario"]
-    for key, runs in table.groupby(by):
+    for (graph, scenario), runs in table.groupby(["graph_ablation", "scenario"]):
         for metric in METRICS:
             gap = runs[f"{metric}_vs_real"]
             rows.append(
                 {
-                    **dict(zip(by, key, strict=True)),
+                    "graph_ablation": graph,
+                    "scenario": scenario,
                     "metric": metric,
                     "runs": len(runs),
-                    "graphs": runs["graph_seed"].nunique(),
+                    "graphs": runs["graph_seed"].nunique() if graph == "permuted" else 1,
                     "seeds": runs["seed"].nunique(),
                     "mean": runs[metric].mean(),
                     "sd_training": runs.groupby("graph_seed")[metric].std().mean(),
                     "sd_graph": runs.groupby("seed")[metric].std().mean(),
-                    "paired_runs": int(gap.notna().sum()),
                     "mean_vs_real": gap.mean(),
                     "pct_vs_real": 100 * (gap / runs[f"{metric}_real"]).mean(),
                     "runs_worse_than_real": int((gap > 0).sum()),
@@ -300,60 +349,47 @@ def topology_summary(table):
 
 def topology_figure(table, path):
     """GCN error on each message-passing graph minus the road graph's at the same training
-    seed, B0, same cells; one row of panels per training condition. A marker is one graph
-    (ten relabellings), its bar the spread over training seeds. The directed graphs are
-    sparser than the road graph, so read downstream against upstream for direction."""
-    runs = table[(table["model"] == "gcn") & (table["scenario"] == "B0")]
+    seed, B0, same cells. A marker is one training seed or one relabelling. The directed
+    graphs are sparser than the road graph, so read downstream against upstream for
+    direction."""
+    runs = table[table["scenario"] == "B0"]
     graphs = {
         "none": "self-only",
         "permuted": "relabelled",
+        "proximity": "proximity",
         "downstream": "downstream",
         "upstream": "upstream",
-        "proximity": "proximity",
     }
     panels = {"forecast_mae": "Held-out forecast MAE", "corrected_mae_all": "Corrected effect MAE"}
-    conditions = [name for name in ("expanded", "recent") if (runs["training"] == name).any()]
-    figure, axes = plt.subplots(
-        len(conditions), 2, figsize=(7.5, 3.3 * len(conditions)), squeeze=False
-    )
-    for row, condition in zip(axes, conditions, strict=True):
-        trained = runs[runs["training"] == condition]
-        for axis, (metric, label) in zip(row, panels.items(), strict=True):
-            axis.axhline(0, color=GREY, linewidth=1)
-            for x, topology in enumerate(graphs):
-                draws = trained[trained["graph_ablation"] == topology].groupby("graph_seed")
-                draws = draws[f"{metric}_vs_real"].agg(["mean", "std"])
-                axis.errorbar(
-                    x + np.linspace(-0.3, 0.3, len(draws)) * (len(draws) > 1),
-                    draws["mean"],
-                    yerr=draws["std"].fillna(0.0),
-                    fmt="o",
-                    color=COLOURS[0],
-                    markersize=4,
-                    capsize=2,
-                    linewidth=1,
-                )
-            road = trained.loc[trained["graph_ablation"] == "real", metric].mean()
-            title = f"{label}, {condition} training\nroad graph: {road:.2f} mph"
-            axis.set_title(title, fontsize=8)
-            axis.set_ylabel("difference from the road graph (mph)")
-            axis.set_xticks(range(len(graphs)), graphs.values(), rotation=20)
+    figure, axes = plt.subplots(1, 2, figsize=(7.5, 3.3))
+    for axis, (metric, label) in zip(axes, panels.items(), strict=True):
+        axis.axhline(0, color=GREY, linewidth=1)
+        for x, topology in enumerate(graphs):
+            gaps = runs.loc[runs["graph_ablation"] == topology, f"{metric}_vs_real"]
+            axis.plot(
+                x + np.linspace(-0.25, 0.25, len(gaps)) * (len(gaps) > 1),
+                gaps,
+                "o",
+                color=COLOURS[0],
+                markersize=4,
+            )
+            axis.plot([x - 0.3, x + 0.3], [gaps.mean()] * 2, color=COLOURS[1], linewidth=1.5)
+        road = runs.loc[runs["graph_ablation"] == "real", metric].mean()
+        axis.set_title(f"{label}\nroad graph: {road:.2f} mph", fontsize=8)
+        axis.set_ylabel("difference from the road graph (mph)")
+        axis.set_xticks(range(len(graphs)), graphs.values(), rotation=20)
     figure.tight_layout()
     figure.savefig(path, dpi=200)
     plt.close(figure)
 
 
 def calibration_table(root, arms):
-    """The exposure heads (recent training, per-minibatch exposure-balanced loss, expanded
-    training) beside the residual estimators and a zero-effect predictor, on the cells all
-    of them share at each seed and scenario."""
-    suffix = {"treatment-balanced": "-balanced", "expanded-treatment": "-expanded"}
-    frames = []
-    for arm in arms:
-        cells = pd.read_parquet(root / arm / "cells.parquet")
-        cells["model"] += suffix.get(arm.split("/")[0], "")
-        frames.append(cells)
-    cells = pd.concat(frames, ignore_index=True)
+    """The exposure heads beside the residual GCN, all trained on the recent era with the
+    same inputs, and a zero-effect predictor, on the cells all of them share at each seed
+    and scenario. The heads learn from crash-affected outcomes as well, the residual
+    model from crash-free ones only, so this compares estimators, not graphs."""
+    cells = pd.concat([pd.read_parquet(root / arm / "cells.parquet") for arm in arms])
+    cells["model"] += "/" + cells["graph"]
     truth = cells.drop_duplicates(causal.CELL).drop(columns=["model", "estimator"])
     return causal.recovery_table(cells, truth.drop(columns="estimated_effect"))
 
@@ -361,45 +397,34 @@ def calibration_table(root, arms):
 def calibration_figure(table, path):
     """Left: mean estimated against mean realised effect per size bin under B0. Right: the
     estimate on rings whose true effect is zero under B1. Shared cells, mean over seeds,
-    bars the spread over seeds; dashed is the exposure-balanced loss, dotted expanded
-    training."""
+    bars the spread over seeds."""
     rows = table[table["support"] == "common"]
     series = (
-        ("treatment_mlp", "exposure-head"),
-        ("treatment_gcn", "exposure-head"),
-        ("gcn", "corrected"),
-        ("gcn", "corrected-matched"),
+        ("treatment/real", "exposure-head"),
+        ("treatment/none", "exposure-head"),
+        ("gcn/real", "corrected"),
+        ("gcn/real", "corrected-matched"),
     )
-    variants = {"": "-", "-balanced": "--", "-expanded": ":"}
     figure, (sizes, null) = plt.subplots(1, 2, figsize=(7.5, 3.4))
     for position, (model, estimator) in enumerate(series):
-        for shift, (variant, style) in enumerate(variants.items()):
-            chosen = rows[(rows["model"] == model + variant) & (rows["estimator"] == estimator)]
-            if chosen.empty:
-                continue
-            look = dict(color=COLOURS[position], marker=MARKERS[position], markersize=4)
-            by_size = chosen[(chosen["scenario"] == "B0") & (chosen["group"] == "magnitude")]
-            by_size = by_size.groupby("value")[["true_event", "estimated_event"]].mean()
-            by_size = by_size.sort_values("true_event")
-            sizes.plot(
-                by_size["true_event"],
-                by_size["estimated_event"],
-                style,
-                label=f"{model}{variant} {estimator}",
-                **look,
-            )
-            rings = chosen[(chosen["scenario"] == "B1-null") & (chosen["group"] == "hop")]
-            rings = rings[rings["value"].astype(str) != "0"]
-            rings = rings.groupby(rings["value"].astype(int))["estimated_event"]
-            null.errorbar(
-                rings.mean().index + (position + 0.3 * shift - 1.8) * 0.1,
-                rings.mean(),
-                yerr=rings.std().fillna(0.0),
-                linestyle="none",
-                capsize=2,
-                markerfacecolor="none" if variant else None,
-                **look,
-            )
+        chosen = rows[(rows["model"] == model) & (rows["estimator"] == estimator)]
+        look = dict(color=COLOURS[position], marker=MARKERS[position], markersize=4)
+        by_size = chosen[(chosen["scenario"] == "B0") & (chosen["group"] == "magnitude")]
+        by_size = by_size.groupby("value")[["true_event", "estimated_event"]].mean()
+        by_size = by_size.sort_values("true_event")
+        label = f"{model} {estimator}"
+        sizes.plot(by_size["true_event"], by_size["estimated_event"], label=label, **look)
+        rings = chosen[(chosen["scenario"] == "B1-null") & (chosen["group"] == "hop")]
+        rings = rings[rings["value"].astype(str) != "0"]
+        rings = rings.groupby(rings["value"].astype(int))["estimated_event"]
+        null.errorbar(
+            rings.mean().index + (position - 1.5) * 0.1,
+            rings.mean(),
+            yerr=rings.std().fillna(0.0),
+            linestyle="none",
+            capsize=2,
+            **look,
+        )
     low = min(sizes.get_xlim()[0], sizes.get_ylim()[0])
     sizes.plot([low, 0], [low, 0], color=GREY, linewidth=1, label="calibrated")
     sizes.axhline(0, color=GREY, linewidth=1, linestyle=":", label="zero-effect predictor")
@@ -465,7 +490,8 @@ def event_study_figure(trajectory, cohort, placebo, path):
 def robustness_table(root, arms):
     """Whole-hour effect per ring for each event-study arm: the nominal event-level
     interval, block-bootstrap intervals by crash road and by week (two separate
-    sensitivities), the effect without the crash bin, and the arm's mean placebo."""
+    sensitivities), the effect without the crash bin, on crashes within 25 m, and the
+    arm's mean placebo."""
     rows = []
     for arm in arms:
         hour = pd.read_csv(root / arm / "effect_uncertainty.csv")
@@ -474,9 +500,11 @@ def robustness_table(root, arms):
             index=["hop", "effect"], columns="block", values=["blocks", "low", "high"]
         )
         wide.columns = [f"{stat}_{block}" for stat, block in wide.columns]
-        later = pd.read_csv(root / arm / "effect_after_first_bin.csv").set_index("hop")["effect"]
+        wide = wide.reset_index()
+        for name in ("effect_after_first_bin", "effect_within_25m"):
+            effect = pd.read_csv(root / arm / f"{name}.csv").set_index("hop")["effect"]
+            wide = wide.join(effect.rename(name), on="hop")
         placebo = pd.read_csv(root / arm / "pre_trends.csv").groupby("hop")["effect"].mean()
-        wide = wide.reset_index().join(later.rename("effect_after_first_bin"), on="hop")
         wide = wide.join(placebo.rename("placebo").round(3), on="hop")
         wide.insert(0, "arm", arm)
         rows.append(wide)
@@ -485,67 +513,19 @@ def robustness_table(root, arms):
 
 def collect(root, out, stages):
     """The result index, stacked tables and figures, built beside `out` and swapped in
-    whole; if the swap fails the report that was there stays. An arm counts once its
-    `.done` marker and its files exist and its cell table holds the rows it recorded. A
+    whole; if the swap fails the report that was there stays. Only arms `complete`
+    accepts count, so nothing from another revision or preparation is ever stacked. A
     table built from some of its arms is `partial`; a figure is drawn only from complete
-    stages. Arms from two revisions or two preparations are never stacked or compared:
-    the index then only says which arms carry which."""
+    stages, and then every comparison it pairs must find its pair."""
     root, out = Path(root), Path(out)
-    done = {p.name for p in (root / ".done").glob("*")}
-    have, version = {}, {}
-    for stage, (action, _, arms) in stages.items():
-        have[stage] = []
-        for task, arm in enumerate(arms if action != "report" else []):  # never itself
-            folder = root / arm["name"]
-            if f"{stage}-{task}" in done and all((folder / f).is_file() for f in FILES[action]):
-                record = json.loads((folder / "summary.json").read_text())
-                scored = folder / "cells.parquet"
-                if scored.is_file() and pq.read_metadata(scored).num_rows != record["cells"]:
-                    continue
-                have[stage].append(arm["name"])
-                version[arm["name"]] = f"code {record['code']}, data {record['data'][:12]}"
-
+    have = {
+        stage: [arm["name"] for task, arm in enumerate(arms) if complete(root, stage, task, stages)]
+        for stage, (action, _, arms) in stages.items()
+        if action != "report"
+    }
     building = out.with_name(out.name + ".building")
     shutil.rmtree(building, ignore_errors=True)
     building.mkdir(parents=True)
-
-    def publish(index):
-        table = pd.DataFrame(index)
-        table.to_csv(building / "result_index.csv", index=False)
-        absent = [
-            row["artifact"]
-            for row in index
-            if row["status"] in ("ready", "partial")
-            and "." in row["artifact"]  # a file, not a count of arms
-            and not (building / row["artifact"]).is_file()
-        ]
-        if absent:
-            raise FileNotFoundError(f"the report lists {absent} and did not write them")
-        previous = out.with_name(out.name + ".previous")
-        shutil.rmtree(previous, ignore_errors=True)
-        if out.exists():
-            out.rename(previous)
-        try:
-            building.rename(out)
-        except OSError:  # the last report stays published
-            if previous.exists():
-                previous.rename(out)
-            raise
-        shutil.rmtree(previous, ignore_errors=True)
-        return table
-
-    if len(set(version.values())) > 1:
-        return publish(
-            [
-                {
-                    "artifact": found,
-                    "status": "incompatible",
-                    "arms": " ".join(arm for arm, its in version.items() if its == found),
-                }
-                for found in sorted(set(version.values()))
-            ]
-        )
-
     index = []
 
     def finished(needed):
@@ -557,82 +537,94 @@ def collect(root, out, stages):
             "ready" if len(names) == total else "partial" if names and not figure else "missing"
         )
         index.append({"artifact": artifact, "status": status, "arms": f"{len(names)}/{total}"})
+        return len(names) == total
 
-    studied = [stage for stage, (action, _, _) in stages.items() if action != "report"]
-    note("study", *finished(studied))
-    by_action = {}
-    for stage in studied:
-        by_action.setdefault(stages[stage][0], []).append(stage)
+    note("study", *finished(have))
+    for stage in have:
         note(f"{stage} arms", *finished([stage]))
+    fitted = [stage for stage in have if stages[stage][0] == "forecast"]
+    events = [stage for stage in have if stages[stage][0] == "event"]
 
-    names, total = finished(by_action["forecast"])
+    names, total = finished(fitted)
     for name in ("forecast.csv", "recovery.csv", "synthetic_audit.csv"):
         note(name, names, total)
     if names:
         forecast = stacked(root, names, "results.csv")
         forecast.to_csv(building / "forecast.csv", index=False)
-        error = forecast[["arm", "model", "mae"]].rename(columns={"mae": "forecast_mae"})
-        recovery = stacked(root, names, "effect_recovery.csv").merge(
-            error, on=["arm", "model"], how="left"
-        )
+        error = forecast[["arm", "mae"]].rename(columns={"mae": "forecast_mae"})
+        recovery = stacked(root, names, "effect_recovery.csv").merge(error, on="arm")
         recovery.to_csv(building / "recovery.csv", index=False)
         metrics = arm_metrics(recovery)
         # every arm of one seed draws the same events and controls
         injected = stacked(root, names, "synthetic_audit.csv")
         injected = injected.drop_duplicates(["scenario", "seed", "estimator"])
-        injected = injected.drop(columns=["arm", "training", *CARRIED[1:]])
-        injected.to_csv(building / "synthetic_audit.csv", index=False)
+        injected.drop(columns=["arm", "training", *CARRIED[1:]]).to_csv(
+            building / "synthetic_audit.csv", index=False
+        )
 
     # Expanded against recent-only training at the same seed, once under the fixed-epoch
     # protocol, where more windows are also more updates, and once at equal updates.
     names, total = finished(EXPANSION)
-    note("expansion.csv", names, total)
+    every = note("expansion.csv", names, total)
     if names:
         table = metrics[metrics["arm"].isin(names)]
-        table = table[table["model"].isin(table.loc[table["training"] == "expanded", "model"])]
-        pair = ["equal_updates", "model", "seed", "scenario"]
-        table = paired(table, table["training"] == "recent", pair, "recent")
-        spent = ["val_mae", "train_windows", "epochs", "updates", "examples", "fit_seconds"]
-        cost = forecast[["arm", "model", *spent]]
-        table.merge(cost, on=["arm", "model"]).to_csv(building / "expansion.csv", index=False)
+        trained = table.loc[table["training"] == "expanded", ["model", "graph_ablation"]]
+        table = table.merge(trained.drop_duplicates())
+        pair = ["equal_updates", "model", "graph_ablation", "seed", "scenario"]
+        table = paired(table, table["training"] == "recent", pair, "recent", every)
+        spent = ["val_mae", "train_windows", "epochs", "best_epoch", "updates", "examples"]
+        cost = forecast[["arm", *spent, "fit_seconds"]]
+        table.merge(cost, on="arm").to_csv(building / "expansion.csv", index=False)
 
     names, total = finished(GRAPHS)
-    note("topology.csv", names, total)
+    every = note("topology.csv", names, total)
     note("topology_summary.csv", names, total)
     note("fig_topology.png", names, total, figure=True)
     if names:
-        table = metrics[metrics["arm"].isin(names)]
-        pair = ["training", "model", "seed", "scenario"]
-        table = paired(table, table["graph_ablation"] == "real", pair, "real")
+        table = metrics[metrics["arm"].isin(names) & (metrics["model"] == "gcn")]
+        pair = ["model", "seed", "scenario"]
+        table = paired(table, table["graph_ablation"] == "real", pair, "real", every)
         table.to_csv(building / "topology.csv", index=False)
         topology_summary(table).to_csv(building / "topology_summary.csv", index=False)
-        if len(names) == total:
+        if every:
             topology_figure(table, building / "fig_topology.png")
 
     names, total = finished(HEADS)
-    note("calibration.csv", names, total)
+    every = note("calibration.csv", names, total)
     note("fig_calibration.png", names, total, figure=True)
-    if names:
-        table = calibration_table(root, names)
+    heads = [arm for arm in names if arm.startswith(("treatment/", "forecast/gcn-"))]
+    if heads:
+        table = calibration_table(root, heads)
         table.to_csv(building / "calibration.csv", index=False)
-        if len(names) == total:
+        if every:
             calibration_figure(table, building / "fig_calibration.png")
 
-    names, total = finished(by_action["event"])
+    names, total = finished(events)
     note("robustness.csv", names, total)
     note("effect_by_era.csv", names, total)
     if names:
         robustness_table(root, names).to_csv(building / "robustness.csv", index=False)
-        by_era = stacked(root, names, "effect_by_era.csv")
-        by_era.to_csv(building / "effect_by_era.csv", index=False)
-    names, total = finished(["event", "sensitivity"])
-    note("fig_event_study.png", names, total, figure=True)
-    if len(names) == total:
-        cohort = root / "event/effect_fixed_cohort.csv"
+        stacked(root, names, "effect_by_era.csv").to_csv(
+            building / "effect_by_era.csv", index=False
+        )
+    drawn = [arm for arm in names if arm in ("event/matched", "event/holdout-pretrend")]
+    if note("fig_event_study.png", drawn, 2, figure=True):
+        cohort = root / "event/matched/effect_fixed_cohort.csv"
         event_study_figure(
-            pd.read_csv(root / "event/pre_trajectory.csv"),
+            pd.read_csv(root / "event/matched/pre_trajectory.csv"),
             pd.read_csv(cohort) if cohort.stat().st_size > 1 else None,  # empty: no fixed cohort
-            pd.read_csv(root / "sensitivity/holdout-pretrend/pre_trends.csv"),
+            pd.read_csv(root / "event/holdout-pretrend/pre_trends.csv"),
             building / "fig_event_study.png",
         )
-    return publish(index)
+
+    table = pd.DataFrame(index)
+    table.to_csv(building / "result_index.csv", index=False)
+    built = table[
+        table["status"].isin(["ready", "partial"])
+        & table["artifact"].str.contains(".", regex=False)
+    ]
+    absent = [name for name in built["artifact"] if not (building / name).is_file()]
+    if absent:
+        raise FileNotFoundError(f"the report lists {absent} and did not write them")
+    install(building, out)
+    return table

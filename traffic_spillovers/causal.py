@@ -98,20 +98,6 @@ def arm_table(
     return table, availability
 
 
-def nearest_on_target(crash_arm, control_arm):
-    """Per (event, ring road), the one control nearest on that road's own level and trend."""
-    keys, stats = ["event_id", "road"], ["baseline", "trend"]
-    target = crash_arm.groupby(keys, as_index=False)[stats].first()
-    candidates = control_arm.groupby([*keys, "origin"], as_index=False)[stats].first()
-    gap = candidates.merge(target, on=keys, suffixes=("", "_crash"))
-    gap["distance"] = abs(gap.baseline - gap.baseline_crash) / max(
-        float(crash_arm.baseline.std()), 1e-6
-    )
-    gap["distance"] += abs(gap.trend - gap.trend_crash) / max(float(crash_arm.trend.std()), 1e-6)
-    best = gap.loc[gap.groupby(keys).distance.idxmin(), [*keys, "origin"]]
-    return control_arm.merge(best, on=[*keys, "origin"])
-
-
 def event_study(
     reference,
     events,
@@ -120,7 +106,6 @@ def event_study(
     hops,
     stats,
     reported=None,
-    match_target=False,
     steps=None,
     buses=None,
 ):
@@ -138,8 +123,6 @@ def event_study(
         steps=steps,
         buses=buses,
     )
-    if match_target:
-        control_arm = nearest_on_target(crash_arm, control_arm)
     keys = ["event_id", "road", "hop", "minutes"]
     pooled = control_arm.groupby(keys, as_index=False).agg(
         control_delta=("delta", "mean"), n_controls=("delta", "size")

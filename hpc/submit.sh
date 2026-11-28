@@ -2,7 +2,7 @@
 # Queue the study on Rivanna from a clean commit:  bash hpc/submit.sh [--preflight | --resume]
 #   (nothing)    every arm, into an OUT_DIR that does not exist yet
 #   --preflight  preparation and the first arm of each PREFLIGHT stage, nothing else
-#   --resume     every arm without a completion marker, so it also follows a preflight
+#   --resume     every arm not complete, so it also follows a preflight
 # DATA_DIR holds the fetched archives, OUT_DIR everything the study writes.
 set -euo pipefail
 mode=${1:-}
@@ -36,22 +36,21 @@ fi
 # The snapshot's own environment from its lockfile; a no-op once complete, so an
 # interrupted first sync is finished here and jobs never touch uv.
 uv sync --locked --project "$OUT_DIR/src"
-matrix=$("$OUT_DIR/src/.venv/bin/python" "$OUT_DIR/src/run.py" stages)   # stage, shape, arms
+# Per stage: shape, arms, and the tasks the study's own completion check does not accept.
+matrix=$("$OUT_DIR/src/.venv/bin/python" "$OUT_DIR/src/run.py" pending --out "$OUT_DIR")
 
-submit() {  # stage dependency -> job id; nothing when no arm of it is wanted
-    read -r shape arms <<<"$(awk -v s="$1" '$1 == s {print $2, $3}' <<<"$matrix")"
-    local pending="" t wanted=$arms
+submit() {  # stage dependency -> job id; nothing when no task of it is wanted
+    local shape arms pending resources=$CPU device=cpu array=""
+    read -r shape arms pending <<<"$(awk -v s="$1" '$1 == s {print $2, $3, $4}' <<<"$matrix")"
     if [[ $mode == --preflight ]]; then
-        [[ " $PREFLIGHT " == *" $1 "* ]] || return 0
-        wanted=1
+        [[ " $PREFLIGHT " == *" $1 "* && ,$pending, == *,0,* ]] || return 0
+        pending=0
     fi
-    for (( t = 0; t < wanted; t++ )); do [[ -f $OUT_DIR/.done/$1-$t ]] || pending+=",$t"; done
-    [[ -n $pending ]] || return 0
-    local resources=$CPU device=cpu array=""
+    [[ $pending != - ]] || return 0
     [[ $shape != gpu ]] || { resources=$GPU; device=cuda; }
     [[ $1 != prepare ]] || resources=$PREPARE
     [[ $1 != report ]] || resources=$REPORT
-    (( arms == 1 )) || array="--array=${pending#,}$([[ $shape == gpu ]] && echo "%$GPU_CONCURRENCY")"
+    (( arms == 1 )) || array="--array=$pending$([[ $shape == gpu ]] && echo "%$GPU_CONCURRENCY")"
     # shellcheck disable=SC2086
     sbatch --parsable --account=$ACCOUNT $resources $array ${2:+--dependency=$2 --kill-on-invalid-dep=yes} \
         --job-name="spill-$1" --output="$OUT_DIR/logs/$1-%j.log" \
@@ -65,6 +64,5 @@ for stage in $(awk '$1 != "prepare" && $1 != "report" {print $1}' <<<"$matrix");
     job=$(submit "$stage" "${prepare:+afterok:$prepare}")
     [[ -z $job ]] || { every+=:$job; echo "spill-$stage $job"; }
 done
-rm -f "$OUT_DIR/.done/report-0"   # the report always reruns and says how much it rests on
 echo "spill-report $(submit report "${every:+afterany$every}")"
 echo "queued $revision${mode:+ ($mode)} -> $OUT_DIR"

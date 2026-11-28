@@ -86,14 +86,6 @@ def pre_event_stats(values, history, lag=0):
     return mean(history, lag), mean(half, lag) - mean(history - half, half + lag)
 
 
-def smooth_over_neighbourhood(stat, reach):
-    finite = np.isfinite(stat)
-    weights = reach.astype(stat.dtype)
-    total = np.where(finite, stat, 0.0) @ weights.T
-    count = finite.astype(stat.dtype) @ weights.T
-    return np.divide(total, count, out=np.full_like(total, np.nan), where=count > 0)
-
-
 def crash_index(crashes, times, segment_ids):
     """Each crash's (bin, road) and whether it is on this grid. An unknown segment is
     rejected, not snapped; a NaT is not bin 0; a crash before the grid keeps its
@@ -231,7 +223,6 @@ class Windows(Dataset):
         usable,
         history,
         horizon,
-        neighbour=None,
         exposure=None,
     ):
         self.values = torch.from_numpy(values)
@@ -242,12 +233,11 @@ class Windows(Dataset):
         self.clean = torch.from_numpy(clean)
         self.origins = torch.from_numpy(origins)
         self.usable = torch.from_numpy(usable)
-        self.neighbour = None if neighbour is None else torch.from_numpy(neighbour)
         self.exposure = None if exposure is None else torch.from_numpy(exposure)
         self.history, self.horizon = history, horizon
         self.mean, self.std = 0.0, 1.0  # build_windows sets both from the training cells
         self.num_roads = values.shape[1]
-        self.num_features = len(FEATURES) + static.shape[1] + (neighbour is not None)
+        self.num_features = len(FEATURES) + static.shape[1]
 
     def at(self, origins, usable):
         """Same grid and statistics, different windows."""
@@ -283,11 +273,6 @@ class Windows(Dataset):
             clock.expand(self.history, self.num_roads, clock.shape[-1]),
             self.static.expand(self.history, *self.static.shape),
         ]
-        if self.neighbour is not None:
-            nearby = self.neighbour[lag]
-            channels.append(
-                torch.where(torch.isfinite(nearby), self.encode(nearby), 0.0).unsqueeze(-1)
-            )
         item = {
             "x": torch.cat(channels, dim=-1),
             "x_mask": x_mask,
@@ -328,15 +313,11 @@ def build_windows(tables, cfg, label_exposure=False):
             tables["crashes"], times, segment_ids, edges, cfg["exposure_hops"], horizon
         )
         origins, usable = crash_free_roads(values, dirty, history, horizon, stride)
-        neighbour = exposure = None
-        if cfg["neighbour_hops"]:  # real graph, masked cells only
-            masked = np.where(~dirty & np.isfinite(values), values, np.nan).astype(values.dtype)
-            reach = neighbourhood(edges, len(segment_ids), cfg["neighbour_hops"])
-            neighbour = smooth_over_neighbourhood(masked, reach)
+        exposure = None
         if label_exposure:
             exposure = exposure_labels(tables["crashes"], times, segment_ids, edges, horizon)
         whole[era] = Windows(
-            values, times, static, ~dirty, origins, usable, history, horizon, neighbour, exposure
+            values, times, static, ~dirty, origins, usable, history, horizon, exposure
         )
     recent = whole.pop("recent")
     splits = split_windows(len(recent), -(-(history + horizon) // stride))
@@ -344,13 +325,12 @@ def build_windows(tables, cfg, label_exposure=False):
         name: recent.at(recent.origins.numpy()[index], recent.usable.numpy()[index])
         for name, index in splits.items()
     }
-    # Normalise on crash-free training cells only: later recent bins would leak and a
-    # crashed cell would make the fill value for a missing speed crash-depressed.
+    # One normalisation for every condition, from the crash-free cells of the recent
+    # training period: later bins would leak, a crashed cell would make the fill value for
+    # a missing speed crash-depressed, and older eras would make expanded training differ
+    # from recent-only training in its preprocessing as well as its data.
     cut = int(sets["train"].origins[-1]) + 1
-    training = [(recent, cut), *((data, None) for data in whole.values())]
-    seen = np.concatenate(
-        [data.values.numpy()[:end][data.clean.numpy()[:end]] for data, end in training]
-    )
+    seen = recent.values.numpy()[:cut][recent.clean.numpy()[:cut]]
     seen = seen[np.isfinite(seen)]
     spread = float(seen.std())
     sets |= whole
@@ -368,8 +348,6 @@ def event_datasets(
     stats,
     held_out=True,
     match_pre_event=True,
-    match_hops=0,
-    edge_index=None,
     max_gap=None,
 ):
     """One row per eligible crash (origin = the last bin before it; crash-free observed
@@ -384,12 +362,8 @@ def event_datasets(
     eligible = control_finder(reference, fitted_cells(reference) if held_out else None)
     bins, roads, on_grid = crash_index(crashes, times, segment_ids)
     rng = np.random.default_rng(seed)
-    level, trend = stats
-    if match_hops:
-        reach = neighbourhood(edge_index, len(segment_ids), match_hops)
-        level, trend = (smooth_over_neighbourhood(s, reach) for s in (level, trend))
     until = int(reference.origins[-1]) + 1 if held_out else None
-    spread = matching_scales((level, trend), until)
+    spread = matching_scales(stats, until)
 
     events, pairs, seen = [], [], set()
     for record, crash_bin, road, known in zip(
@@ -416,7 +390,7 @@ def event_datasets(
         }
         events.append({**shared, "crash_time": times[int(crash_bin)], "origin": origin})
         if match_pre_event:
-            chosen = nearest_pre_event(candidates, origin, road, (level, trend), spread, controls)
+            chosen = nearest_pre_event(candidates, origin, road, stats, spread, controls)
         else:
             chosen = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
         pairs += [{**shared, "origin": int(t)} for t in np.atleast_1d(chosen)]
