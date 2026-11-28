@@ -1,6 +1,9 @@
 """Forecasters, training loop, metrics, per-cell residuals. `mlp`/`gcn` and `tgru`/`stgcn`
 differ only in edges, so those pairs isolate the graph."""
 
+import itertools
+import time
+
 import numpy as np
 import pandas as pd
 import torch
@@ -174,18 +177,28 @@ def predict(model, batch, edge_index):
     return model.predict(batch)
 
 
-def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=False):
+def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=False, steps=None):
+    """The model at its best validation epoch, and what training it took. An epoch is one
+    shuffled pass and training stops after `patience` epochs without improvement. With
+    `steps`, an epoch is instead exactly that many minibatches drawn by cycling the
+    shuffled windows, reshuffled every pass, and none is skipped: two training sets of
+    any size then get the same number of optimiser updates."""
+    record = {"epochs": 0, "updates": 0, "examples": 0}
     if not isinstance(model, nn.Module):
-        return model.fit(sets["train"])
+        return model.fit(sets["train"]), record
     where = torch.device(device)
     model.to(where)
     edge_index = edge_index.to(where)
     loader = DataLoader(sets["train"], batch_size=BATCH, shuffle=True)
+    cycled = itertools.chain.from_iterable(itertools.repeat(loader))
     optimiser = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     best, best_epoch, state = float("inf"), 0, None
+    started = time.time()
     for epoch in range(1, epochs + 1):
         model.train()
-        for batch in loader:
+        for batch in itertools.islice(cycled, steps) if steps else loader:
+            record["updates"] += 1
+            record["examples"] += len(batch["origin"])
             batch = on_device(batch, where)
             scored = (predict(model, batch, edge_index), batch["y"], batch["y_mask"])
             if balance_exposure:
@@ -196,14 +209,18 @@ def fit(model, sets, edge_index, epochs, patience, device, balance_exposure=Fals
             loss.backward()
             optimiser.step()
         val = evaluate(model, sets["val"], edge_index, device)["mae"]
-        print(f"  epoch {epoch:3d}  val MAE {val:6.3f} mph", flush=True)
+        record["epochs"] = epoch
+        spent = f"{record['updates']:,} updates, {time.time() - started:.0f} s"
+        print(f"  epoch {epoch:3d}  val MAE {val:6.3f} mph  {spent}", flush=True)
         if val < best - 1e-5:
             best, best_epoch = val, epoch
             state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        elif epoch - best_epoch >= patience:
+        elif not steps and epoch - best_epoch >= patience:
             break
+    if where.type == "cuda":
+        print(f"  peak GPU memory {torch.cuda.max_memory_allocated(where) / 2**30:.2f} GiB")
     model.load_state_dict(state)
-    return model
+    return model, record
 
 
 def _loop(model, data, edge_index, device):

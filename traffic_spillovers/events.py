@@ -370,12 +370,14 @@ def event_datasets(
     match_pre_event=True,
     match_hops=0,
     edge_index=None,
+    max_gap=None,
 ):
     """One row per eligible crash (origin = the last bin before it; crash-free observed
     history; first report in its cell; at least one control) and one per (crash,
     control) pair: the controls nearest on pre-crash level and trend from `stats`, or
     a seeded random draw; with `held_out`, never a cell a forecaster was fitted on, and
-    the matching scales come from the bins up to the last training origin."""
+    the matching scales come from the bins up to the last training origin. `max_gap`
+    keeps only controls within that many bins of the crash."""
     history, horizon = reference.history, reference.horizon
     values, clean = reference.values.numpy(), reference.clean.numpy()
     times, n_bins = reference.times, values.shape[0]
@@ -403,6 +405,8 @@ def event_datasets(
             continue
         seen.add((origin, int(road)))
         candidates = eligible(origin, road)
+        if max_gap:
+            candidates = candidates[np.abs(candidates - origin) <= max_gap]
         if not len(candidates):
             continue
         shared = {

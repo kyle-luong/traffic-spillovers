@@ -28,10 +28,18 @@ ARCHIVES = (
 )
 CRASHES = "85ca-t3if"
 LIMIT = 10_000_000  # rows a request may return; a day of speeds is about 150 thousand
-CRASH_COLUMNS = (
-    "crash_record_id,crash_date,crash_type,damage,street_no,"
-    "street_direction,street_name,latitude,longitude"
-)
+#: kind -> the timestamp column, the columns fetched, and the span of one request: the
+#: older speed archive answers a day in seconds and a week in minutes; a month of crashes
+#: is about ten thousand records.
+SOURCES = {
+    "speeds": ("time", "time,segment_id,speed,bus_count", "D"),
+    "crashes": (
+        "crash_date",
+        "crash_record_id,crash_date,crash_type,damage,street_no,"
+        "street_direction,street_name,latitude,longitude",
+        "MS",
+    ),
+}
 TABLES = ("crashes", "segments", "edges", "directed_edges")  # beside one speed grid per era
 
 
@@ -57,11 +65,6 @@ def _soda(dataset, select, where):
     return f"{PORTAL}/{dataset}.csv?" + urllib.parse.urlencode(query)
 
 
-def days(start, end):
-    first, last = date.fromisoformat(start), date.fromisoformat(end)
-    return [first + timedelta(days=n) for n in range((last - first).days)]
-
-
 def archive(start, end):
     """The one archive holding all of `[start, end)`; a span reaching into the gap is refused."""
     first, last = date.fromisoformat(start), date.fromisoformat(end)
@@ -71,45 +74,63 @@ def archive(start, end):
     return inside[0]
 
 
-def fetch_speeds(start, end, data_dir):
-    """One request per day, and beside each the portal's own count of the same rows. The
-    older archive takes minutes to begin answering for a week and seconds for a day."""
-    dataset = archive(start, end)
-    chunks = data_dir / "speed-chunks"
-    chunks.mkdir(parents=True, exist_ok=True)
+def partitions(kind, start, end):
+    """The dataset and one `(file stem, filter)` per request: half-open spans that tile
+    `[start, end)`, cut at every midnight for speeds and at every month start for crashes."""
+    column, _, step = SOURCES[kind]
+    dataset = archive(start, end) if kind == "speeds" else CRASHES
+    inner = pd.date_range(start, end, freq=step).date
+    edges = sorted({date.fromisoformat(start), *inner, date.fromisoformat(end)})
+    return dataset, [
+        (f"{dataset}_{a}_{b}", f"{column} >= '{a}T00:00:00' AND {column} < '{b}T00:00:00'")
+        for a, b in zip(edges, edges[1:], strict=False)
+    ]
+
+
+def fetch(kind, start, end, data_dir):
+    """Every partition's rows and, beside them, the portal's own count of the same query.
+    A file, cached or new, stands only if it ends on a whole row and holds exactly the
+    counted rows; otherwise both are fetched once more, and a second mismatch is an error."""
+    dataset, wanted = partitions(kind, start, end)
+    folder = data_dir / "chunks"
+    folder.mkdir(parents=True, exist_ok=True)
     written = []
-    for day in days(start, end):
-        chunk = chunks / f"speeds_{day}.csv"
-        where = f"time >= '{day}T00:00:00' AND time < '{day + timedelta(days=1)}T00:00:00'"
-        wanted = {chunk: "time,segment_id,speed,bus_count", chunk.with_suffix(".count"): "count(*)"}
-        for path, select in wanted.items():
-            if not path.is_file() or path.stat().st_size == 0:
-                print(f"get  {path.name}", flush=True)
-                _get(_soda(dataset, select, where), path)
+    for stem, where in wanted:
+        chunk, counted = folder / f"{stem}.csv", folder / f"{stem}.count"
+        for _ in range(2):
+            for path, select in ((chunk, SOURCES[kind][1]), (counted, "count(*)")):
+                if not path.is_file():
+                    print(f"get  {path.name}", flush=True)
+                    _get(_soda(dataset, select, where), path)
+            text = chunk.read_bytes()
+            rows = text.count(b"\n") - 1 if text.endswith(b"\n") else -1  # less the header
+            if counted.read_text().replace('"', "").split()[-1:] == [str(rows)]:
+                break
+            chunk.unlink()
+            counted.unlink()
+        else:
+            raise ValueError(f"{chunk.name}: twice not the rows the portal counted")
         written.append(chunk)
     return written
 
 
 def fetch_identity(start, end, data_dir):
-    """What every segment id denoted in the first and in the last hour of a span."""
-    path = data_dir / f"segment-identity_{start}_{end}.csv"
+    """How the archive described every segment in the midday hour of a span's first day,
+    of each quarter's first day and of its last day."""
+    dataset = archive(start, end)
+    path = data_dir / "chunks" / f"{dataset}_identity_{start}_{end}.csv"
     if not path.is_file():
         last = date.fromisoformat(end) - timedelta(days=1)
-        hours = [f"time between '{day}T12:00:00' and '{day}T13:00:00'" for day in (start, last)]
+        quarters = pd.date_range(start, last, freq="QS").date
+        sampled = sorted({date.fromisoformat(start), *quarters, last})
+        hours = [f"time between '{day}T12:00:00' and '{day}T13:00:00'" for day in sampled]
         select = (
-            "segment_id,street,direction,from_street,to_street,"
+            "time,segment_id,street,direction,from_street,to_street,"
             "start_longitude,start_latitude,end_longitude,end_latitude"
         )
-        _get(_soda(archive(start, end), select, " OR ".join(hours)), path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _get(_soda(dataset, select, " OR ".join(hours)), path)
     return pd.read_csv(path)
-
-
-def fetch_crashes(start, end, data_dir):
-    path = data_dir / f"chicago-crashes_{start}_{end}.csv"
-    if not path.is_file():
-        where = f"crash_date >= '{start}T00:00:00' AND crash_date < '{end}T00:00:00'"
-        _get(_soda(CRASHES, CRASH_COLUMNS, where), path)
-    return [path]
 
 
 def _timestamps(values):
@@ -133,6 +154,7 @@ def csv_to_parquet(sources, destination, kind, window):
         staged = Path(tmp) / "dataset"
         staged.mkdir()
         for source in sources:
+            span = source.stem.split("_")[1:]  # the request's own [first, last)
             with pd.read_csv(source, dtype=str, chunksize=500_000) as reader:
                 for batch, frame in enumerate(reader):
                     frame.columns = frame.columns.str.strip().str.lower()
@@ -140,8 +162,8 @@ def csv_to_parquet(sources, destination, kind, window):
                         continue
                     frame = frame.rename(columns={time_column: "timestamp"})
                     frame["timestamp"] = _timestamps(frame["timestamp"])
-                    if not frame["timestamp"].between(*window, inclusive="left").all():
-                        raise ValueError(f"{source.name} holds rows outside {window}")
+                    if not frame["timestamp"].between(*span, inclusive="left").all():
+                        raise ValueError(f"{source.name} holds rows outside its span")
                     types = dict.fromkeys(frame.columns, pa.string())
                     types["timestamp"] = pa.timestamp("us")
                     if kind == "speeds":
@@ -177,10 +199,7 @@ def csv_to_parquet(sources, destination, kind, window):
                         max_rows_per_group=64_000,
                     )
                     rows[source.name] += len(frame)
-            if rows[source.name] >= LIMIT:
-                raise ValueError(f"{source.name} reached the request limit and is truncated")
-            counted = source.with_suffix(".count")
-            if counted.is_file() and rows[source.name] != int(pd.read_csv(counted).iloc[0, 0]):
+            if rows[source.name] != int(pd.read_csv(source.with_suffix(".count")).iloc[0, 0]):
                 raise ValueError(f"{source.name}: {rows[source.name]} rows, not the portal's count")
             with source.open("rb") as handle:  # so a later fetch shows whether the portal changed
                 digests[source.name] = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -199,7 +218,7 @@ def csv_to_parquet(sources, destination, kind, window):
 
 
 def dataset_manifest(path, kind, window):
-    """The manifest, checked for kind, window, file count and a conversion of every day."""
+    """The manifest, checked for kind, window, file count and a conversion of every partition."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
@@ -211,26 +230,25 @@ def dataset_manifest(path, kind, window):
         files,
     ):
         raise ValueError(f"{path}: not a complete {kind} conversion for {window}: {manifest}")
-    if kind == "speeds":  # a day may hold no rows, but only if the portal counted none
-        absent = sorted(
-            {f"speeds_{day}.csv" for day in days(*window)} - set(manifest["rows_by_source"])
-        )
-        if absent:
-            raise ValueError(f"{path}: no conversion of {absent[:5]}")
+    # a partition may hold no rows, but only if the portal counted none
+    wanted = {f"{stem}.csv" for stem, _ in partitions(kind, *window)[1]}
+    absent = sorted(wanted - set(manifest["rows_by_source"]))
+    if absent:
+        raise ValueError(f"{path}: no conversion of {absent[:5]}")
     return manifest
 
 
 def ensure_datasets(eras, crash_window, data_dir):
     """Fetch and convert what is not already whole: one speed dataset per era, one of crashes."""
-    wanted = {f"speeds-{era}": ("speeds", window, fetch_speeds) for era, window in eras.items()}
-    wanted["crashes"] = ("crashes", crash_window, fetch_crashes)
+    wanted = {f"speeds-{era}": ("speeds", window) for era, window in eras.items()}
+    wanted["crashes"] = ("crashes", crash_window)
     manifests = {}
-    for name, (kind, window, fetch) in wanted.items():
+    for name, (kind, window) in wanted.items():
         destination = data_dir / "parquet" / name
         try:
             manifests[name] = dataset_manifest(destination, kind, window)
         except (OSError, ValueError, KeyError):
-            csv_to_parquet(fetch(*window, data_dir), destination, kind, window)
+            csv_to_parquet(fetch(kind, *window, data_dir), destination, kind, window)
             manifests[name] = dataset_manifest(destination, kind, window)
     return data_dir / "parquet", manifests
 
@@ -262,24 +280,44 @@ def load_tables(path, eras, prefixes=("speeds",)):
     return {name: pd.read_parquet(Path(path) / f"{name}.parquet") for name in names}
 
 
-def align_grid(rows, segment_ids, column):
-    """`[bins, roads]` on a gap-free 10-minute grid of the source's Chicago local time, NaN
-    where nothing was reported, and how many cells held more than one report. Reports in
-    one cell are averaged, so row order cannot matter. The hour skipped each spring is
-    simply unreported; the source carries no second copy of the hour repeated each autumn."""
+def align_grid(rows, segment_ids):
+    """Speeds and bus counts as `[bins, roads]` frames on a gap-free 10-minute grid of the
+    source's Chicago local time, NaN where nothing was reported, and what the source
+    repeated on the study's roads. A cell is the mean of its estimates, so row order cannot
+    matter and a record without an estimate (-1 at the source) never dilutes one. The hour
+    skipped each spring is simply unreported; the source carries no second copy of the
+    hour repeated each autumn."""
     when = rows["timestamp"].dt.floor(FREQ)
     times = pd.date_range(when.min(), when.max(), freq=FREQ)
-    value = rows[column].to_numpy("float64")
     road = np.minimum(np.searchsorted(segment_ids, rows["segment_id"]), len(segment_ids) - 1)
-    known = (segment_ids[road] == rows["segment_id"].to_numpy()) & np.isfinite(value)
+    known = segment_ids[road] == rows["segment_id"].to_numpy()
     bins = ((when - times[0]) // pd.Timedelta(FREQ)).to_numpy()
-    cell = bins[known] * len(segment_ids) + road[known]
-    count = np.bincount(cell, minlength=len(times) * len(segment_ids))
-    total = np.bincount(cell, weights=value[known], minlength=len(count))
-    grid = np.where(count > 0, total / np.maximum(count, 1), np.nan).astype("float32")
-    frame = pd.DataFrame(grid.reshape(len(times), -1), columns=[str(s) for s in segment_ids])
-    frame.insert(0, "time", times)
-    return frame, int((count > 1).sum())
+    cell = (bins * len(segment_ids) + road)[known]
+    size = len(times) * len(segment_ids)
+    speed, buses = (rows[column].to_numpy("float64")[known] for column in ("speed", "bus_count"))
+    valid = np.isfinite(speed)
+    records = np.bincount(cell, minlength=size)
+    estimates = np.bincount(cell[valid], minlength=size)
+    total = np.bincount(cell[valid], weights=speed[valid], minlength=size)
+    squares = np.bincount(cell[valid], weights=speed[valid] ** 2, minlength=size)
+    again = rows.iloc[np.flatnonzero(known)[records[cell] > 1]]
+    repeats = {
+        "records_repeated_exactly": int(again.duplicated(["timestamp", "segment_id"]).sum()),
+        "cells_with_two_records": int((records > 1).sum()),
+        "cells_with_two_estimates": int((estimates > 1).sum()),
+        "cells_with_two_without_estimate": int((records - estimates > 1).sum()),
+        # n * sum(x^2) = sum(x)^2 exactly when the n estimates are equal
+        "cells_with_differing_estimates": int((estimates * squares - total**2 > 1e-6).sum()),
+    }
+
+    def frame(total, count):
+        grid = np.where(count > 0, total / np.maximum(count, 1), np.nan).astype("float32")
+        table = pd.DataFrame(grid.reshape(len(times), -1), columns=[str(s) for s in segment_ids])
+        table.insert(0, "time", times)
+        return table
+
+    bus_total = np.bincount(cell, weights=buses, minlength=size)
+    return frame(total, estimates), frame(bus_total, records), repeats
 
 
 def source_audit(rows):
@@ -289,7 +327,7 @@ def source_audit(rows):
     valid = rows["speed"].notna()
     frame = pd.DataFrame(
         {
-            "month": rows["timestamp"].dt.strftime("%Y-%m"),
+            "month": rows["timestamp"].dt.to_period("M"),  # a string per row would not fit
             "segment_id": rows["segment_id"],
             "no_estimate": ~valid,
             "zero": rows["speed"] == 0,
@@ -311,6 +349,7 @@ def source_audit(rows):
         )
         .round(4)
         .reset_index()
+        .astype({"month": str})
     )
 
 

@@ -30,6 +30,7 @@ from traffic_spillovers.data import (
     write_tables,
 )
 from traffic_spillovers.events import (
+    WEEK_SLOTS,
     build_windows,
     event_datasets,
     fitted_cells,
@@ -86,8 +87,9 @@ FROZEN = {
     "drop_zero_speed": False,
     "graph_ablation": "real",
     "graph_seed": 42,
-    # Chosen before any training: on the 881 segments a four-month sample observes, k=4
-    # gives 4,420 symmetrised arcs against the road graph's 4,744; k=5 overshoots by more.
+    # Fixed before any training on a four-month sample: on its 881 segments k=4 gives
+    # 4,420 symmetrised arcs against the road graph's 4,744 and k=5 overshoots by more.
+    # `graph_audit.csv` holds the counts on the roads a preparation really observes.
     "proximity_k": 4,
     "seed": 42,
     "controls": 5,
@@ -97,12 +99,14 @@ FROZEN = {
     "match_hops": 0,
     "match_target": False,
     "holdout_pretrend": False,
+    "control_weeks": None,  # controls from the whole era, however far from the crash
     "crash_distance_m": MATCH_LIMIT_M,
     "bootstrap_draws": 1000,
     "models": MODELS,
     "effect_model": "gcn",
     "epochs": 20,
     "patience": 4,
+    "equal_updates": False,
     "balance_exposure": False,
     "events": 200,
     "magnitude": (4.0, 12.0),
@@ -155,6 +159,7 @@ STAGES = {
         ],
     ),
     # The same two models with 2018-2023 added to training; `forecast` holds their pairs.
+    # Both train for up to the same number of epochs, so more data is also more updates.
     "expansion": (
         "forecast",
         "gpu",
@@ -167,6 +172,26 @@ STAGES = {
                 **EXPANDED,
             }
             for seed in SEEDS
+        ],
+    ),
+    # That pair under one compute budget: early stopping off and every epoch cut to the
+    # minibatches of one pass over the recent training windows, so both conditions take
+    # the same number of optimiser updates. The budget follows from the recent training
+    # set's size alone; the expanded arm draws its minibatches from all eras' windows.
+    "equal-updates": (
+        "forecast",
+        "gpu",
+        [
+            {
+                "name": f"equal-updates/{training}-seed{seed}",
+                "models": ("tgru", "gcn"),
+                "seed": seed,
+                "effect_model": None,
+                "equal_updates": True,
+                **extra,
+            }
+            for seed in SEEDS
+            for training, extra in (("recent", {}), ("expanded", EXPANDED))
         ],
     ),
     # The original ablation: real / none / one relabelling; gcn at three seeds, stgcn at one.
@@ -304,6 +329,8 @@ STAGES = {
         [
             {"name": "sensitivity/holdout-pretrend", "holdout_pretrend": True},
             {"name": "sensitivity/within-25m", "crash_distance_m": 25},
+            # Fixed before any effect was read: a control may otherwise lie two years away.
+            {"name": "sensitivity/within-8-weeks", "control_weeks": 8},
         ],
     ),
     "report": ("report", "cpu", [{"name": "paper"}]),
@@ -384,39 +411,59 @@ def prepare(cfg, root, out, data_dir):
     eras = cfg["eras"]
     window = [{era: list(span) for era, span in eras.items()}, list(cfg["crash_window"])]
     grids = [f"{kind}-{era}" for kind in ("speeds", "buses") for era in eras]
-    tables = existing_tables(root, window, [*TABLES, *grids, "crash_audit", "source_audit"])
+    audits = ["crash_audit", "source_audit", "era_audit"]
+    tables = existing_tables(root, window, [*TABLES, *grids, *audits])
     if tables is None:
         parquet, manifests = ensure_datasets(eras, cfg["crash_window"], data_dir)
         recent = load_speed_dataset(parquet / "speeds-recent", eras["recent"])
         observed = np.unique(recent.loc[recent["speed"].notna(), "segment_id"])
         del recent
         crashes = load_crash_dataset(parquet / "crashes", cfg["crash_window"])
-        segments, edges, directed, audit, street_graph = build_road_graph(observed, crashes)
+        if crashes["crash_record_id"].duplicated().any():  # the source had none in 2026
+            raise ValueError("the crash source repeats a crash_record_id")
+        segments, edges, directed, audit, facts = build_road_graph(observed, crashes)
         tables = processed_tables(audit, segments, edges, directed, cfg["crash_window"][1])
         tables["crash_audit"] = audit
         segment_ids = np.sort(segments["segment_id"].unique())
-        source, duplicates = [], {}
+        source, described = [], []
         for era, span in eras.items():  # one era's rows in memory at a time
-            renamed = identity_mismatches(fetch_identity(*span, data_dir), segment_ids)
+            identity = fetch_identity(*span, data_dir)
+            renamed = identity_mismatches(identity.drop(columns="time"), segment_ids)
             if len(renamed):
                 raise ValueError(f"{era}: segment ids {renamed.tolist()} denote other roads")
             rows = load_speed_dataset(parquet / f"speeds-{era}", span)
-            tables[f"speeds-{era}"], duplicates[era] = align_grid(rows, segment_ids, "speed")
-            tables[f"buses-{era}"], _ = align_grid(rows, segment_ids, "bus_count")
+            tables[f"speeds-{era}"], tables[f"buses-{era}"], repeats = align_grid(rows, segment_ids)
             source.append(source_audit(rows).assign(era=era, dataset=archive(*span)))
+            # A segment no sampled hour described is not contradicted, and not verified.
+            unseen = np.setdiff1d(segment_ids, identity["segment_id"]).astype(str)
+            cells = tables[f"speeds-{era}"].iloc[:, 1:].notna().sum()
+            described.append(
+                {
+                    "era": era,
+                    "dataset": archive(*span),
+                    "identity_days_sampled": identity["time"].str[:10].nunique(),
+                    "segments": len(segment_ids),
+                    "segments_matching_reference": len(segment_ids) - len(unseen),
+                    "segments_unverified": len(unseen),
+                    "unverified_share_of_cells": float(cells[unseen].sum() / cells.sum()),
+                    **repeats,
+                }
+            )
         tables["source_audit"] = pd.concat(source, ignore_index=True)
+        tables["era_audit"] = pd.DataFrame(described)
         write_tables(tables, root / "processed")
         provenance = {
             "window": window,
             "datasets": manifests,
-            "duplicate_cells": duplicates,
-            "street_graph_sha256": street_graph,
+            **facts,
             "rows": {name: len(table) for name, table in tables.items()},
         }
         (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
     audit = tables.pop("crash_audit")
-    tables.pop("source_audit").to_csv(out / "source_audit.csv", index=False)
+    for name in audits[1:]:
+        tables.pop(name).to_csv(out / f"{name}.csv", index=False)
+    print(pd.read_csv(out / "era_audit.csv").T.to_string(header=False))
     history = [era for era in eras if era != "recent"]
     sets, edge_index = build_windows(tables, {**cfg, "extra_eras": history}, label_exposure=True)
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
@@ -578,6 +625,8 @@ def forecast(cfg, root, out, device):
     )
     factual = {name: data.factual() for name, data in sets.items()} if conditioned else None
     identity = json.dumps([cfg, code_version(), data_version(root)], default=str)
+    # One pass over the recent training windows, whatever else is trained on.
+    steps = -(-len(train) // CAPACITY["batch_size"]) if cfg["equal_updates"] else None
     fitted, table = {}, []
     for name in cfg["models"]:
         set_seed(cfg["seed"])  # per model, so a subset reproduces the full list
@@ -595,7 +644,7 @@ def forecast(cfg, root, out, device):
         else:
             print(f"training {name}", flush=True)
             started = time.time()
-            model = fit(
+            model, spent = fit(
                 model,
                 fitting,
                 edges,
@@ -603,8 +652,9 @@ def forecast(cfg, root, out, device):
                 cfg["patience"],
                 device,
                 cfg["balance_exposure"],
+                steps,
             )
-            saved = {"identity": identity, "seconds": round(time.time() - started)}
+            saved = {"identity": identity, **spent, "fit_seconds": round(time.time() - started)}
             if isinstance(model, torch.nn.Module):  # renamed whole, so a killed job leaves none
                 torch.save({**saved, "state": model.state_dict()}, checkpoint.with_suffix(".part"))
                 checkpoint.with_suffix(".part").replace(checkpoint)
@@ -618,7 +668,7 @@ def forecast(cfg, root, out, device):
                 **{f"mae_{k}min": v for k, v in scores["mae_by_minutes"].items()},
                 "val_mae": evaluate(model, sets["val"], edges, device)["mae"],
                 "train_windows": len(fitting["train"]),
-                "fit_seconds": saved["seconds"],
+                **{k: saved[k] for k in ("epochs", "updates", "examples", "fit_seconds")},
             }
         )
         print(f"  {name:16s} test MAE {scores['mae']:6.3f}")
@@ -642,17 +692,21 @@ def forecast(cfg, root, out, device):
         estimate.to_csv(out / "effect_estimate.csv", index=False)
         print(estimate.to_string(index=False))
 
+    started = time.time()
     cells, truth, audit = synthetic_recovery(cfg, train, test, fitted, edge_index, edges, device)
     cells.to_parquet(out / "cells.parquet", index=False)
     causal.recovery_table(cells, truth).to_csv(out / "effect_recovery.csv", index=False)
     audit.to_csv(out / "synthetic_audit.csv", index=False)
-    write_summary(root, out, cfg, {"windows": {name: len(data) for name, data in sets.items()}})
+    print(f"scored {len(cells):,} cells in {time.time() - started:.0f} s")
+    windows = {name: len(data) for name, data in sets.items()}
+    write_summary(root, out, cfg, {"windows": windows, "cells": len(cells)})
 
 
 def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
     """One era's matched study, every control drawn from the era itself: its events, the
     DiD cells after and before the crash, the placebo cells, the same contrast on how many
-    buses reported, availability, pre-event balance and the cells left without a control."""
+    buses reported, availability and measurement support by arm, pre-event balance, the
+    cells left without a control and how many days each control lies from its crash."""
     hops, leads = cfg["hops"], cfg["leads"]
     stats = pre_event_stats(data.values.numpy(), data.history)
     match_stats = stats
@@ -671,6 +725,7 @@ def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
         match_pre_event=not cfg["random_controls"],
         match_hops=cfg["match_hops"],
         edge_index=edge_index,
+        max_gap=cfg["control_weeks"] and cfg["control_weeks"] * WEEK_SLOTS,
     )
     # A stricter location match keeps the event, its segment and its controls.
     near = crashes.loc[crashes["distance_m"] <= cfg["crash_distance_m"], "crash_record_id"]
@@ -680,11 +735,16 @@ def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
     )
     study = (events, controls, edge_index, hops)
     reported = causal.reported_cells(crashes, data.times, segment_ids)
-    did, seen, lost = causal.event_study(data, *study, stats, reported, cfg["match_target"])
+    bus_grid = buses.iloc[:, 1:].to_numpy("float32")
+    did, seen, lost = causal.event_study(
+        data, *study, stats, reported, cfg["match_target"], buses=bus_grid
+    )
     before = np.arange(1 - data.history, 1)
     counted = copy.copy(data)
-    counted.values = torch.from_numpy(buses.iloc[:, 1:].to_numpy("float32"))
-    bus_stats = pre_event_stats(counted.values.numpy(), data.history)
+    counted.values = torch.from_numpy(bus_grid)
+    bus_stats = pre_event_stats(bus_grid, data.history)
+    apart = controls.merge(events[["event_id", "origin"]], on="event_id", suffixes=("", "_crash"))
+    apart = (apart["origin"] - apart["origin_crash"]).abs() * BIN_MINUTES / 1440
     return {
         "events": events,
         "did": did,
@@ -696,6 +756,7 @@ def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
         "availability": seen,
         "balance": causal.pre_event_balance(events, controls, stats),
         "attrition": pd.DataFrame(sorted(lost.items()), columns=["hop", "cells_without_a_control"]),
+        "apart": pd.DataFrame({"days": apart}),
     }
 
 
@@ -717,7 +778,7 @@ def event(cfg, root, out):
         )
         for era in eras
     ]
-    events, did, before, placebo, buses, availability, balance, attrition = (
+    events, did, before, placebo, buses, availability, balance, attrition, apart = (
         pd.concat([study[name].assign(era=era) for era, study in zip(eras, studies, strict=True)])
         for name in studies[0]
     )
@@ -757,6 +818,16 @@ def event(cfg, root, out):
         "covariate_balance": causal.covariate_balance(balance),
         "availability": availability,
         "attrition": attrition,
+        # How far in the calendar a crash lies from its controls, which share its era.
+        "control_distance": apart.groupby("era")["days"]
+        .agg(
+            pairs="size",
+            median_days="median",
+            p90_days=lambda days: days.quantile(0.9),
+            share_over_90_days=lambda days: (days > 90).mean(),
+        )
+        .round(3)
+        .reset_index(),
     }
     for name, frame in written.items():
         frame.to_csv(out / f"{name}.csv", index=False)

@@ -7,6 +7,7 @@ from pathlib import Path
 import matplotlib
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
@@ -28,16 +29,19 @@ FILES = {
     "event": ("summary.json", "effect_by_hop.csv", "effect_by_era.csv", "effect_uncertainty.csv"),
 }
 #: the stages each paired table and figure is built from
+EXPANSION = ("forecast", "expansion", "equal-updates")
 GRAPHS = ("graph-ablation", "relabelling", "topology", "expanded-graphs")
 HEADS = ("treatment", "treatment-balanced", "expanded-treatment")
 CARRIED = (
     "seed",
     "graph_ablation",
     "graph_seed",
+    "equal_updates",
     "random_controls",
     "match_hops",
     "match_target",
     "holdout_pretrend",
+    "control_weeks",
     "crash_distance_m",
 )
 #: what paired arms are compared on, all MAE in mph on the cells an arm's estimators share
@@ -232,7 +236,8 @@ def arm_metrics(recovery):
     forecast error; `raw_*`, the forecaster's error on the effect cells, which is exactly
     the raw residual's error; `corrected_*`, the matched-corrected effect error overall
     and per ring. `keys` signs those cells."""
-    keys = ["arm", "training", "model", "graph_ablation", "graph_seed", "seed", "scenario"]
+    keys = ["arm", "training", "equal_updates", "model", "graph_ablation", "graph_seed"]
+    keys += ["seed", "scenario"]
     rows = recovery[
         (recovery["support"] == "common")
         & recovery["estimator"].isin(["raw", "corrected"])
@@ -251,14 +256,16 @@ def arm_metrics(recovery):
 
 def paired(table, reference, on, name):
     """Each row beside the `reference` row sharing `on`; `_vs_{name}` is the row minus it.
-    A pair is refused unless both were scored on exactly the same cells."""
-    other = table.loc[reference, [*on, "keys", *METRICS]]
+    A pair is refused unless both were scored on exactly the same cells: as many, with
+    the same signature."""
+    other = table.loc[reference, [*on, "keys", "cells", *METRICS]]
     table = table.merge(other, on=on, how="left", suffixes=("", f"_{name}"), validate="m:1")
-    if (table[f"keys_{name}"].notna() & (table[f"keys_{name}"] != table["keys"])).any():
+    keys, cells = table[f"keys_{name}"], table[f"cells_{name}"]
+    if (keys.notna() & ((keys != table["keys"]) | (cells != table["cells"]))).any():
         raise ValueError(f"an arm and its {name} pair were scored on different cells")
     for metric in METRICS:
         table[f"{metric}_vs_{name}"] = table[metric] - table[f"{metric}_{name}"]
-    return table.drop(columns=f"keys_{name}")
+    return table.drop(columns=[f"keys_{name}", f"cells_{name}"])
 
 
 def topology_summary(table):
@@ -478,20 +485,66 @@ def robustness_table(root, arms):
 
 def collect(root, out, stages):
     """The result index, stacked tables and figures, built beside `out` and swapped in
-    whole. An arm counts once its `.done` marker and its files exist; a table built from
-    some of its arms is `partial`; a figure is drawn only from complete stages; summaries
-    from two revisions or two preparations make everything incompatible."""
+    whole; if the swap fails the report that was there stays. An arm counts once its
+    `.done` marker and its files exist and its cell table holds the rows it recorded. A
+    table built from some of its arms is `partial`; a figure is drawn only from complete
+    stages. Arms from two revisions or two preparations are never stacked or compared:
+    the index then only says which arms carry which."""
     root, out = Path(root), Path(out)
     done = {p.name for p in (root / ".done").glob("*")}
-    have, provenance = {}, set()
+    have, version = {}, {}
     for stage, (action, _, arms) in stages.items():
         have[stage] = []
         for task, arm in enumerate(arms if action != "report" else []):  # never itself
             folder = root / arm["name"]
             if f"{stage}-{task}" in done and all((folder / f).is_file() for f in FILES[action]):
-                have[stage].append(arm["name"])
                 record = json.loads((folder / "summary.json").read_text())
-                provenance.add(json.dumps([record["code"], record["data"]], sort_keys=True))
+                scored = folder / "cells.parquet"
+                if scored.is_file() and pq.read_metadata(scored).num_rows != record["cells"]:
+                    continue
+                have[stage].append(arm["name"])
+                version[arm["name"]] = f"code {record['code']}, data {record['data'][:12]}"
+
+    building = out.with_name(out.name + ".building")
+    shutil.rmtree(building, ignore_errors=True)
+    building.mkdir(parents=True)
+
+    def publish(index):
+        table = pd.DataFrame(index)
+        table.to_csv(building / "result_index.csv", index=False)
+        absent = [
+            row["artifact"]
+            for row in index
+            if row["status"] in ("ready", "partial")
+            and "." in row["artifact"]  # a file, not a count of arms
+            and not (building / row["artifact"]).is_file()
+        ]
+        if absent:
+            raise FileNotFoundError(f"the report lists {absent} and did not write them")
+        previous = out.with_name(out.name + ".previous")
+        shutil.rmtree(previous, ignore_errors=True)
+        if out.exists():
+            out.rename(previous)
+        try:
+            building.rename(out)
+        except OSError:  # the last report stays published
+            if previous.exists():
+                previous.rename(out)
+            raise
+        shutil.rmtree(previous, ignore_errors=True)
+        return table
+
+    if len(set(version.values())) > 1:
+        return publish(
+            [
+                {
+                    "artifact": found,
+                    "status": "incompatible",
+                    "arms": " ".join(arm for arm, its in version.items() if its == found),
+                }
+                for found in sorted(set(version.values()))
+            ]
+        )
 
     index = []
 
@@ -503,18 +556,14 @@ def collect(root, out, stages):
         status = (
             "ready" if len(names) == total else "partial" if names and not figure else "missing"
         )
-        if len(provenance) > 1:
-            status = "incompatible"
         index.append({"artifact": artifact, "status": status, "arms": f"{len(names)}/{total}"})
 
-    building = out.with_name(out.name + ".building")
-    shutil.rmtree(building, ignore_errors=True)
-    building.mkdir(parents=True)
+    studied = [stage for stage, (action, _, _) in stages.items() if action != "report"]
+    note("study", *finished(studied))
     by_action = {}
-    for stage, (action, _, _) in stages.items():
-        if action != "report":
-            by_action.setdefault(action, []).append(stage)
-            note(f"{stage} arms", *finished([stage]))
+    for stage in studied:
+        by_action.setdefault(stages[stage][0], []).append(stage)
+        note(f"{stage} arms", *finished([stage]))
 
     names, total = finished(by_action["forecast"])
     for name in ("forecast.csv", "recovery.csv", "synthetic_audit.csv"):
@@ -534,15 +583,17 @@ def collect(root, out, stages):
         injected = injected.drop(columns=["arm", "training", *CARRIED[1:]])
         injected.to_csv(building / "synthetic_audit.csv", index=False)
 
-    names, total = finished(["forecast", "expansion"])
+    # Expanded against recent-only training at the same seed, once under the fixed-epoch
+    # protocol, where more windows are also more updates, and once at equal updates.
+    names, total = finished(EXPANSION)
     note("expansion.csv", names, total)
     if names:
         table = metrics[metrics["arm"].isin(names)]
         table = table[table["model"].isin(table.loc[table["training"] == "expanded", "model"])]
-        table = paired(
-            table, table["training"] == "recent", ["model", "seed", "scenario"], "recent"
-        )
-        cost = forecast[["arm", "model", "val_mae", "train_windows", "fit_seconds"]]
+        pair = ["equal_updates", "model", "seed", "scenario"]
+        table = paired(table, table["training"] == "recent", pair, "recent")
+        spent = ["val_mae", "train_windows", "epochs", "updates", "examples", "fit_seconds"]
+        cost = forecast[["arm", "model", *spent]]
         table.merge(cost, on=["arm", "model"]).to_csv(building / "expansion.csv", index=False)
 
     names, total = finished(GRAPHS)
@@ -584,9 +635,4 @@ def collect(root, out, stages):
             pd.read_csv(root / "sensitivity/holdout-pretrend/pre_trends.csv"),
             building / "fig_event_study.png",
         )
-
-    table = pd.DataFrame(index)
-    table.to_csv(building / "result_index.csv", index=False)
-    shutil.rmtree(out, ignore_errors=True)
-    building.rename(out)
-    return table
+    return publish(index)

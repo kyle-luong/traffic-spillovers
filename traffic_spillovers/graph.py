@@ -201,20 +201,21 @@ def directed_transitions(roads):
     """Segment A -> B when a matched OSM edge of A ends at the junction a matched edge of B
     leaves, unless B runs back the way A came: a U-turn, however the junction's short
     connecting edges are drawn. The frozen network carries no turn restrictions, so this
-    approximates feasible downstream connectivity rather than legal movements."""
+    approximates feasible downstream connectivity rather than legal movements. Also
+    returns how many U-turns were left out."""
     heading = roads.groupby("segment_id")[["dx", "dy"]].sum()
     heading = heading.div(np.hypot(heading["dx"], heading["dy"]), axis=0)
     leaving = defaultdict(set)
     for row in roads.itertuples():
         leaving[int(row.edge_u)].add(int(row.segment_id))
     limit = np.cos(np.radians(U_TURN_DEGREES))
-    pairs = set()
+    pairs, u_turns = set(), set()
     for row in roads.itertuples():
         arriving = int(row.segment_id)
         for departing in leaving[int(row.edge_v)] - {arriving}:
-            if heading.loc[arriving] @ heading.loc[departing] > limit:
-                pairs.add((arriving, departing))
-    return pd.DataFrame(sorted(pairs), columns=["src", "dst"])
+            forward = heading.loc[arriving] @ heading.loc[departing] > limit
+            (pairs if forward else u_turns).add((arriving, departing))
+    return pd.DataFrame(sorted(pairs), columns=["src", "dst"]), len(u_turns)
 
 
 def segment_tables(graph):
@@ -234,19 +235,22 @@ def segment_tables(graph):
 def build_road_graph(observed, crashes):
     """The committed street network (never re-downloaded: a fresh one renumbers its
     nodes) matched to the observed segments; segments with their midpoints, undirected
-    and directed edges, crash audit, network digest."""
+    and directed edges, crash audit, and the facts provenance keeps about the build."""
     raw = gzip.decompress((DATA / "chicago_road_network.graphml.gz").read_bytes())
     projected = ox.project_graph(ox.load_graphml(graphml_str=raw.decode()))
     roads, midpoints = match_roads(DATA / "chicago-traffic-segments.json", projected, observed)
     audit = match_crashes(crashes, projected, roads)
     segments, edges = segment_tables(segment_graph(roads))
     segments = segments.merge(midpoints, on="segment_id", validate="1:1")
-    directed = directed_transitions(roads)
-    print(
-        f"{len(segments):,} segments, {len(edges):,} arcs, {len(directed):,} directed; crashes "
-        + ", ".join(f"{k}={v:,}" for k, v in audit.match_status.value_counts().items())
-    )
-    return segments, edges, directed, audit, hashlib.sha256(raw).hexdigest()
+    directed, u_turns = directed_transitions(roads)
+    matched = audit["match_status"].value_counts().to_dict()
+    print(f"{len(segments):,} segments, {len(edges):,} arcs, {len(directed):,} directed; {matched}")
+    facts = {
+        "street_graph_sha256": hashlib.sha256(raw).hexdigest(),
+        "u_turns_excluded": u_turns,
+        "crash_records": {"fetched": len(audit), **matched},
+    }
+    return segments, edges, directed, audit, facts
 
 
 def build_edge_index(edges, segment_ids):
