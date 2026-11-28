@@ -53,28 +53,23 @@ from traffic_spillovers.synthetic import (
 
 HISTORY = ("2018-2019", "2020-2021", "2022-2023")
 FROZEN = {
-    # Each era is one contiguous span of one archive. `recent` is the original study and
-    # holds every validation and test window; the others are traffic regimes of the
-    # 2018-2023 archive, which ends nine months before the recent one begins.
+    # one contiguous span of one archive each; `recent` holds the validation and test windows
     "eras": {
         "2018-2019": ("2018-03-01", "2020-01-01"),
         "2020-2021": ("2020-01-01", "2022-01-01"),
         "2022-2023": ("2022-01-01", "2023-09-01"),
         "recent": ("2024-07-01", "2026-04-01"),
     },
-    "crash_window": ("2018-02-28", "2026-04-01"),  # a day early: a boundary crash contaminates
-    "extra_eras": (),  # eras whose windows are added to the recent training windows
+    "crash_window": ("2018-02-28", "2026-04-01"),
+    "extra_eras": (),  # eras added to the recent training windows
     "history": 12,
     "horizon": 6,
     "stride": 1,
     "exposure_hops": 2,
-    "static_features": ("length_m",),  # nothing derived from the road graph
+    "static_features": ("length_m",),
     "drop_zero_speed": False,
     "graph_ablation": "real",
     "graph_seed": 42,
-    # Fixed before any training on a four-month sample: on its 881 segments k=4 gives
-    # 4,420 symmetrised arcs against the road graph's 4,744 and k=5 overshoots by more.
-    # `graph_audit.csv` holds the counts on the roads a preparation really observes.
     "proximity_k": 4,
     "seed": 42,
     "controls": 5,
@@ -82,7 +77,7 @@ FROZEN = {
     "leads": 3,
     "random_controls": False,
     "holdout_pretrend": False,
-    "control_weeks": None,  # controls from the whole era, however far from the crash
+    "control_weeks": None,  # None: controls from the whole era
     "bootstrap_draws": 1000,
     "epochs": 20,
     "patience": 4,
@@ -96,11 +91,10 @@ FROZEN = {
     "placement": "uniform",
 }
 SEEDS = (42, 43, 44)
-GRAPH_SEEDS = tuple(range(42, 52))  # ten relabellings; 42 is the original draw
-NEAR_M = 25  # the stricter crash-location match of the event study
-#: Benchmark 0 is the frozen injection; 1 a true zero on the outer rings; 2 the
-#: plateau shape; 3 confounded placement. (Not "null": pandas reads it back as NaN.)
-#: B0 to B2 place the same events, so a residual estimator scores the same on all three.
+GRAPH_SEEDS = tuple(range(42, 52))
+NEAR_M = 25  # metres, the stricter crash-to-road match
+#: B0 the frozen injection, B1 zero effect on the outer rings, B2 a plateau shape, B3
+#: placement on congested roads; "B1-null" because pandas reads "null" back as NaN
 SCENARIOS = {
     "B0": {},
     "B1-null": {"hop_decay": 0.0},
@@ -108,7 +102,7 @@ SCENARIOS = {
     "B3-congested": {"placement": "congested"},
 }
 EXPANDED = {"extra_eras": HISTORY}
-#: the two models the historical comparisons train: the GRU and the GCN
+#: (model, message graph) of the historical comparisons
 EXPANSION_PAIR = (("stgcn", "none"), ("gcn", "real"))
 
 
@@ -117,10 +111,8 @@ def one_fit(stage, model, graph="real", seed=42, **change):
     return {"name": name, "model": model, "graph_ablation": graph, "seed": seed, **change}
 
 
-#: stage -> (action, Slurm shape, arms); an arm lists only what it changes. A model arm
-#: fits one model and scores every scenario with every estimator on the recent test
-#: windows, whatever it trained on. On the empty graph `gcn` is the MLP and `stgcn` the
-#: GRU. Each stage lists its costliest arm first, the one the preflight runs.
+#: stage -> (action, Slurm shape, arms); an arm lists only what it changes, and each
+#: stage lists its costliest arm first, the one the preflight runs
 STAGES = {
     "prepare": ("prepare", "cpu", [{"name": "audit"}]),
     "baselines": (
@@ -128,8 +120,6 @@ STAGES = {
         "cpu",
         [{"name": f"baselines/{m}", "model": m} for m in ("persistence", "historical_mean")],
     ),
-    # MLP, GCN, GRU and GRU-GCN. The GCN pair is also the road and self-only arms of the
-    # topology comparison and the residual baseline of the exposure heads.
     "forecast": (
         "forecast",
         "gpu",
@@ -146,10 +136,6 @@ STAGES = {
             for seed in SEEDS
         ],
     ),
-    # Ten wrong assignments of the road graph at one seed, so their spread is over graph
-    # draws alone; geographic neighbours at three seeds; travel direction, exploratory, at
-    # one seed each way on one set of directed arcs. Exposure rings, injection and
-    # targets stay on the undirected road graph in every arm.
     "topology": (
         "forecast",
         "gpu",
@@ -166,8 +152,6 @@ STAGES = {
             *[one_fit("topology", "gcn", graph) for graph in ("downstream", "upstream")],
         ],
     ),
-    # The pair with 2018-2023 added to training; `forecast` holds the recent-only fits.
-    # Both may run the same number of epochs, so more windows are also more updates.
     "expansion": (
         "forecast",
         "gpu",
@@ -177,11 +161,6 @@ STAGES = {
             for seed in SEEDS
         ],
     ),
-    # The pair under one compute budget: early stopping off and every epoch cut to the
-    # minibatches of one pass over the recent training windows, so both conditions take
-    # the same number of updates. The budget follows from the recent training set's size;
-    # the expanded arm draws its minibatches from all eras' windows. Three seeds, fixed
-    # before any result, so each pairs with an arm of the fixed-epoch comparison.
     "equal-updates": (
         "forecast",
         "gpu",
@@ -195,8 +174,6 @@ STAGES = {
             for seed in SEEDS
         ],
     ),
-    # Exposure-conditioned heads, supervised on factual outcomes crash or not, beside the
-    # residual GCN of `forecast` on the same inputs and cells.
     "treatment": (
         "forecast",
         "gpu",
@@ -211,10 +188,8 @@ STAGES = {
         "cpu",
         [
             {"name": "event/matched"},
-            # Matching never reads the last `leads` bins, so the placebo there is out of sample.
             {"name": "event/holdout-pretrend", "holdout_pretrend": True},
             {"name": "event/random-controls", "random_controls": True},
-            # Fixed before any effect was read: a control may otherwise lie two years away.
             {"name": "event/within-8-weeks", "control_weeks": 8},
             {"name": "event/nonzero-speeds", "drop_zero_speed": True},
         ],
@@ -247,8 +222,8 @@ def set_seed(seed):
 
 
 def write_summary(root, out, cfg, frames, sets):
-    """Each frame to `out` by its suffix, then the summary: settings, identity, the rows
-    each file holds, which the completion check compares, and the windows used."""
+    """Write each frame by its suffix, then `summary.json`: settings, identity, each file's
+    rows and the windows used."""
     for name, frame in frames.items():
         if name.endswith(".parquet"):
             frame.to_parquet(out / name, index=False)
@@ -289,9 +264,7 @@ def message_graph(tables, segment_ids, edge_index, topology, graph_seed, k):
 
 
 def prepare(cfg, root, out, data_dir):
-    """Acquire every era, match the frozen graph to the roads the recent era observes,
-    grid each era onto those nodes and write the tables with their provenance, unless
-    already prepared; then the source, eligibility, graph and exposure-support audits."""
+    """Acquire, match and grid every era unless already prepared, then write the audits."""
     eras = cfg["eras"]
     window = [{era: list(span) for era, span in eras.items()}, list(cfg["crash_window"])]
     grids = [f"{kind}-{era}" for kind in ("speeds", "buses") for era in eras]
@@ -303,25 +276,24 @@ def prepare(cfg, root, out, data_dir):
         observed = np.unique(recent.loc[recent["speed"].notna(), "segment_id"])
         del recent
         crashes = load_crash_dataset(parquet / "crashes", cfg["crash_window"])
-        if crashes["crash_record_id"].duplicated().any():  # the source had none in 2026
+        if crashes["crash_record_id"].duplicated().any():
             raise ValueError("the crash source repeats a crash_record_id")
         segments, edges, directed, audit, facts = build_road_graph(observed, crashes)
         tables = processed_tables(audit, segments, edges, directed, cfg["crash_window"][1])
         tables["crash_audit"] = audit
         segment_ids = np.sort(segments["segment_id"].unique())
         source, described = [], []
-        for era, span in eras.items():  # one era's rows in memory at a time
+        for era, span in eras.items():
             identity = fetch_identity(*span, data_dir)
             renamed = identity_mismatches(identity.drop(columns="time"), segment_ids)
             if len(renamed):
                 raise ValueError(f"{era}: segment ids {renamed.tolist()} denote other roads")
             rows = load_speed_dataset(parquet / f"speeds-{era}", span)
-            if rows.empty:  # before anything is cached, so a rerun does not reuse it
+            if rows.empty:
                 raise ValueError(f"{era}: the source holds no speeds in {span}")
             speeds, buses, repeats = align_grid(rows, segment_ids, span)
             tables[f"speeds-{era}"], tables[f"buses-{era}"] = speeds, buses
             source.append(source_audit(rows).assign(era=era, dataset=archive(*span)))
-            # A segment no sampled hour described is not contradicted, and not verified.
             unseen = np.setdiff1d(segment_ids, identity["segment_id"]).astype(str)
             cells = speeds.iloc[:, 1:].notna().sum()
             described.append(
@@ -353,7 +325,7 @@ def prepare(cfg, root, out, data_dir):
     sets, edge_index = build_windows(tables, {**cfg, "extra_eras": HISTORY}, label_exposure=True)
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     funnel, monthly = [], []
-    for era in eras:  # the event-study sample of each era, on its own grid
+    for era in eras:
         data = sets["train" if era == "recent" else era]
         stats = pre_event_stats(data.values.numpy(), data.history)
         events, controls = event_datasets(
@@ -374,7 +346,7 @@ def prepare(cfg, root, out, data_dir):
         monthly.append(
             results.monthly_coverage(data, tables["crashes"], events, controls).assign(era=era)
         )
-    train = sets["train"]  # what supervises an exposure head
+    train = sets["train"]
     level = pre_event_stats(train.values.numpy(), train.history)[0]
     graphs = [(t, cfg["graph_seed"]) for t in ("real", "downstream", "upstream", "proximity")]
     graphs += [("permuted", graph_seed) for graph_seed in GRAPH_SEEDS]
@@ -396,21 +368,17 @@ def prepare(cfg, root, out, data_dir):
 
 
 def synthetic_recovery(cfg, sets, model, edge_index, edges, device):
-    """The fitted model's per-cell estimate of B0 to B3 injected into the held-out recent
-    windows, and what each scenario realised. `corrected` subtracts the residual on random
-    eligible controls and `corrected-matched` on the controls nearest in pre-event level
-    and trend; `raw` does not correct; `exposure-head` contrasts two heads."""
+    """Per-cell estimates of B0 to B3 injected into the recent test windows: `raw` residuals,
+    `corrected` and `corrected-matched` residuals minus random or nearest controls' mean
+    residual, or the `exposure-head` contrast."""
     train, test = sets["train"], sets["test"]
     stats = pre_event_stats(test.values.numpy(), test.history)
     scales = matching_scales(stats, int(train.origins[-1]) + 1)
-    # A control is never a cell the model was fitted on or had its epoch chosen on.
     trained_cells = fitted_cells(train) | fitted_cells(sets["val"])
     cells, truths, audit = [], [], []
     placed = None
     for scenario, change in SCENARIOS.items():
         values, events, truth = inject(test, edge_index, {**cfg, **change})
-        # B0 to B2 place the same events on the same roads, so they share their controls
-        # and the untreated forward pass over them.
         if not events.equals(placed):
             placed, control_arm = events, None
             pairs = {
@@ -434,7 +402,6 @@ def synthetic_recovery(cfg, sets, model, edge_index, edges, device):
                 estimator: causal.control_corrected(event_arm, control_arm, rule)
                 for estimator, rule in pairs.items()
             }
-            # On the corrected cells, where its error is the untreated forecast error.
             scored["raw"] = scored["corrected"].assign(estimated=scored["corrected"].effect)
         cells += [
             frame[["event_id", "road", "minutes", "estimated"]].assign(
@@ -478,10 +445,8 @@ def synthetic_recovery(cfg, sets, model, edge_index, edges, device):
 
 
 def forecast(cfg, root, out, device):
-    """Fit the arm's model on the recent training windows and any extra eras, or reuse the
-    checkpoint the same arm, code and data wrote; then its forecast error, with
-    `real_crash_estimate` the paired residual estimate on real crashes, and synthetic
-    recovery."""
+    """Fit the arm's model, or reload the checkpoint the same arm, code and data wrote; then
+    its forecast error, the real-crash residual estimate if asked, and synthetic recovery."""
     tables = load_tables(root / "processed", ("recent", *cfg["extra_eras"]))
     treatment = cfg["model"] == "treatment"
     sets, edge_index = build_windows(tables, cfg, label_exposure=treatment)
@@ -495,11 +460,10 @@ def forecast(cfg, root, out, device):
         cfg["graph_seed"],
         cfg["proximity_k"],
     )
-    # An exposure head is supervised on every observed outcome, crash or not.
     source = {name: data.factual() for name, data in sets.items()} if treatment else sets
     eras = [source[era] for era in ("train", *cfg["extra_eras"])]
     fitting = {"train": ConcatDataset(eras) if cfg["extra_eras"] else eras[0], "val": source["val"]}
-    # One pass over the recent training windows, whatever else is trained on.
+    # one pass over the recent training windows
     steps = -(-len(train) // CAPACITY["batch_size"]) if cfg["equal_updates"] else None
     set_seed(cfg["seed"])
     model = MODELS[cfg["model"]](source["train"])
@@ -514,7 +478,7 @@ def forecast(cfg, root, out, device):
         started = time.time()
         model, spent = fit(model, fitting, edges, cfg["epochs"], cfg["patience"], device, steps)
         spent["fit_seconds"] = round(time.time() - started)
-        if isinstance(model, torch.nn.Module):  # renamed whole, so a killed job leaves none
+        if isinstance(model, torch.nn.Module):
             state = {"identity": identity, "spent": spent, "state": model.state_dict()}
             torch.save(state, checkpoint.with_suffix(".part"))
             checkpoint.with_suffix(".part").replace(checkpoint)
@@ -525,7 +489,7 @@ def forecast(cfg, root, out, device):
         "mae": scores["mae"],
         "rmse": scores["rmse"],
         **{f"mae_{k}min": v for k, v in scores["mae_by_minutes"].items()},
-        "val_mae": evaluate(model, sets["val"], edges, device)["mae"],  # crash-free cells
+        "val_mae": evaluate(model, sets["val"], edges, device)["mae"],
         "train_windows": len(fitting["train"]),
         **spent,
     }
@@ -553,16 +517,11 @@ def forecast(cfg, root, out, device):
 
 
 def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
-    """One era's matched study, every control drawn from the era itself: its events, the
-    DiD cells after and before the crash, the placebo cells, availability and measurement
-    support by arm, pre-event balance, the cells left without a control and how many days
-    each control lies from its crash."""
+    """One era's matched event study, every control from the era itself."""
     hops, leads = cfg["hops"], cfg["leads"]
     stats = pre_event_stats(data.values.numpy(), data.history)
     match_stats = stats
     if cfg["holdout_pretrend"]:
-        # Controls are chosen on the history before the last `leads` bins, so the
-        # placebo on those bins tests observations the matching never read.
         match_stats = pre_event_stats(data.values.numpy(), data.history - leads, leads)
     events, controls = (
         frame.rename(columns={"crash_record_id": "event_id"})
@@ -598,8 +557,7 @@ def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
 
 
 def event(cfg, root, out):
-    """The matched event study of the crashes of every era, pooled over all events and by
-    era, with its diagnostics. No forecaster, so no held-out rule."""
+    """The matched event study of every era's crashes, pooled and by era."""
     eras = ("recent", *HISTORY)
     tables = load_tables(root / "processed", eras, ("speeds", "buses"))
     sets, edge_index = build_windows(tables, {**cfg, "extra_eras": HISTORY})
@@ -634,23 +592,16 @@ def event(cfg, root, out):
         "effect_by_era.csv": by_era,
         "effect_excluding_overlaps.csv": causal.summarise(did[~did["other_crash"]]),
         "effect_fixed_cohort.csv": causal.summarise(cohort) if len(cohort) else pd.DataFrame(),
-        # The crash bin itself can hold a report from before the crash.
         "effect_after_first_bin.csv": causal.summarise(did[did["minutes"] > BIN_MINUTES], ["hop"]),
-        # An event's rings and controls do not depend on another event, so the stricter
-        # location match is these same cells restricted to the nearer crashes. (Of two
-        # crashes in one road's bin the first is the event, near or not.)
         "effect_within_25m.csv": causal.summarise(did[did["event_id"].isin(near)], ["hop"]),
         "effect_uncertainty.csv": causal.interval_sensitivity(
             did, events, cfg["bootstrap_draws"], cfg["seed"]
         ),
         "pre_trends.csv": causal.summarise(placebo),
-        # Descriptive: the level is taken over these same twelve bins, and unless
-        # `holdout_pretrend` the matching read them too.
         "pre_trajectory.csv": causal.summarise(pd.concat([before, did])),
         "covariate_balance.csv": causal.covariate_balance(balance),
         "availability.csv": availability,
         "attrition.csv": attrition,
-        # How far in the calendar a crash lies from its controls, which share its era.
         "control_distance.csv": apart.groupby("era")["days"]
         .agg(
             pairs="size",
@@ -671,7 +622,7 @@ def run(stage, task, root, data_dir, device, **override):
     out = root / cfg["name"]
     out.mkdir(parents=True, exist_ok=True)
     marker = root / ".done" / f"{stage}-{task}"
-    marker.unlink(missing_ok=True)  # a rerun that fails must not keep the old success
+    marker.unlink(missing_ok=True)
     if action == "prepare":
         prepare(cfg, root, out, data_dir)
     elif action == "forecast":
@@ -681,7 +632,7 @@ def run(stage, task, root, data_dir, device, **override):
     else:
         print(results.collect(root, out, STAGES).to_string(index=False))
     marker.parent.mkdir(exist_ok=True)
-    marker.touch()  # last, so a failed arm leaves no marker
+    marker.touch()
     print(f"wrote {out}")
 
 

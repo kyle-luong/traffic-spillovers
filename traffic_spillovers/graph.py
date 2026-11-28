@@ -20,13 +20,13 @@ from scipy.spatial import cKDTree
 from shapely.geometry import LineString
 from shapely.strtree import STRtree
 
-DATA = Path(__file__).resolve().parents[1] / "data"  # the committed frozen inputs
-MATCH_LIMIT_M = 50  # a crash further than this from any road is attributed to none
-# An OSM edge belongs to a segment when they share a street name, their headings
-# are within 45 degrees, and 60% of five sample points lie inside a 40 m corridor.
+DATA = Path(__file__).resolve().parents[1] / "data"
+MATCH_LIMIT_M = 50  # metres from a crash to its nearest road
+# an OSM edge belongs to a segment with its street name, a heading within 45 degrees and
+# 60% of five sample points inside a 40 m corridor
 CORRIDOR_M = 40
 SUPPORT = 0.6
-U_TURN_DEGREES = 150  # segments whose headings differ by more run opposite ways
+U_TURN_DEGREES = 150  # heading difference beyond which a transition is a U-turn
 
 
 def _street(name):
@@ -112,9 +112,8 @@ def match_roads(segments_json, projected, keep):
 def identity_mismatches(
     reported, segment_ids, segments_json=DATA / "chicago-traffic-segments.json"
 ):
-    """Study segments an archive describes differently from the committed reference, by
-    street, direction, cross streets or an endpoint more than about ten metres away. An
-    id that came to denote another road must not be joined to this graph's node."""
+    """Study segments an archive describes with another street, direction or cross street,
+    or with an endpoint more than about ten metres away."""
     fields = {
         "street": "street",
         "direction": "_direction",
@@ -140,8 +139,7 @@ def identity_mismatches(
 
 
 def match_crashes(crashes, projected, roads):
-    """Each crash's segment or why it has none; nearest edge on the full network, so a
-    crash on an unmonitored street is never snapped to a monitored one."""
+    """Each crash's segment, or why it has none, from the nearest edge of the full network."""
     audit = crashes.reset_index(drop=True).rename(columns={"timestamp": "crash_time"})
     latitude = pd.to_numeric(audit.latitude, errors="coerce")
     longitude = pd.to_numeric(audit.longitude, errors="coerce")
@@ -195,11 +193,8 @@ def segment_graph(roads):
 
 
 def directed_transitions(roads):
-    """Segment A -> B when a matched OSM edge of A ends at the junction a matched edge of B
-    leaves, unless B runs back the way A came: a U-turn, however the junction's short
-    connecting edges are drawn. The frozen network carries no turn restrictions, so this
-    approximates feasible downstream connectivity rather than legal movements. Also
-    returns how many U-turns were left out."""
+    """Segment A -> B when a matched OSM edge of A ends where one of B begins and B does not
+    turn back along A; also the number of U-turns left out."""
     heading = roads.groupby("segment_id")[["dx", "dy"]].sum()
     heading = heading.div(np.hypot(heading["dx"], heading["dy"]), axis=0)
     leaving = defaultdict(set)
@@ -225,9 +220,8 @@ def segment_tables(graph):
 
 
 def build_road_graph(observed, crashes):
-    """The committed street network (never re-downloaded: a fresh one renumbers its
-    nodes) matched to the observed segments; segments with their midpoints, undirected
-    and directed edges, crash audit, and the facts provenance keeps about the build."""
+    """The committed street network matched to the observed segments: segments with their
+    midpoints, undirected and directed edges, the crash audit and facts for provenance."""
     raw = gzip.decompress((DATA / "chicago_road_network.graphml.gz").read_bytes())
     projected = ox.project_graph(ox.load_graphml(graphml_str=raw.decode()))
     roads, midpoints = match_roads(DATA / "chicago-traffic-segments.json", projected, observed)
@@ -259,7 +253,7 @@ def build_edge_index(edges, segment_ids):
 
 
 def neighbourhood(edge_index, num_roads, hops):
-    """Reachability within `hops` undirected hops, self included (contamination over-reaches)."""
+    """Reachability within `hops` undirected hops, self included."""
     adjacency = sp.csr_matrix(
         (np.ones(edge_index.size(1), dtype=bool), (edge_index[0].numpy(), edge_index[1].numpy())),
         shape=(num_roads, num_roads),
@@ -279,19 +273,18 @@ def hop_rings(edge_index, num_roads, hops):
 
 
 def proximity_edges(points, k):
-    """Each road linked both ways to its `k` nearest by midpoint; geography, not connectivity."""
+    """Each road linked both ways to its `k` nearest roads by midpoint."""
     near = cKDTree(points).query(points, k + 1)[1]
     road = np.arange(len(points))[:, None]
-    other = near != road  # a twin at the same midpoint may be listed before the road itself
+    other = near != road
     src, dst = np.broadcast_to(road, near.shape)[other], near[other]
     arcs = np.unique(np.concatenate([np.stack([src, dst]), np.stack([dst, src])], axis=1), axis=1)
     return torch.from_numpy(arcs).long()
 
 
 def message_edges(mode, seed, edge_index, directed, points, k):
-    """The graph a model passes messages over. Exposure, injection and targets always use
-    the road graph. `permuted` relabels nodes (same edges, wrong roads), `none` drops
-    every edge, `upstream` reverses `downstream` so a road hears from where its traffic goes."""
+    """The edges a model passes messages over, source to destination. `permuted` relabels the
+    nodes, `none` has no edges, `upstream` reverses `downstream`."""
     if mode == "real":
         return edge_index
     if mode == "none":

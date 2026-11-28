@@ -1,8 +1,6 @@
-"""Windows, masks, splits, exposure labels and matched controls.
-
-`x` is `[batch, history, roads, features]`, `y` is `[batch, horizon, roads]`; speeds
-are normalised on crash-free training cells, and a missing or crash-contaminated
-speed is zero with a false mask."""
+"""Windows, masks, splits, exposure labels and matched controls. `x` is
+`[batch, history, roads, features]` and `y` is `[batch, horizon, roads]`; a missing or
+crash-contaminated speed is zero with a false mask."""
 
 import copy
 
@@ -22,8 +20,7 @@ EXPOSURES = ("none", "own", "hop1", "hop2")
 
 
 def processed_tables(crash_audit, segments, edges, directed, end):
-    """The road tables and the crashes matched to their nodes. Only `end` filters crashes,
-    since contamination runs forward from one reported before an era begins."""
+    """The road tables and the crashes matched to their nodes before `end`."""
     crashes = crash_audit.loc[crash_audit["match_status"] == "matched"].copy()
     crashes["crash_time"] = pd.to_datetime(crashes["crash_time"])
     crashes["segment_id"] = crashes["segment_id"].astype("int64")
@@ -65,13 +62,12 @@ def pre_event_stats(values, history, lag=0):
     the second half's mean minus the first half's; NaN where unobserved."""
     bins, roads = values.shape
     finite = np.isfinite(values)
-    # float64 running sums: a float32 cumsum over a year of bins loses ~0.01 mph.
     total = np.zeros((bins + 1, roads))
     np.cumsum(np.where(finite, values, 0.0), 0, dtype=np.float64, out=total[1:])
     count = np.zeros((bins + 1, roads), dtype=np.int32)
     np.cumsum(finite, 0, dtype=np.int32, out=count[1:])
 
-    def mean(width, back):  # in place, so a call holds two [bins, roads] arrays at most
+    def mean(width, back):
         high = np.clip(np.arange(bins) + 1 - back, 0, bins)
         low = np.clip(high - width, 0, bins)
         seen = count[high]
@@ -87,9 +83,8 @@ def pre_event_stats(values, history, lag=0):
 
 
 def crash_index(crashes, times, segment_ids):
-    """Each crash's (bin, road) and whether it is on this grid. An unknown segment is
-    rejected, not snapped; a NaT is not bin 0; a crash before the grid keeps its
-    negative bin so its wake can still be masked."""
+    """Each crash's (bin, road) and whether it lies on this grid. A crash before the grid
+    keeps its negative bin."""
     when = pd.to_datetime(crashes["crash_time"]).dt.floor(FREQ)
     dated = when.notna().to_numpy()
     bins = np.full(len(when), -1, dtype=np.int64)
@@ -128,8 +123,8 @@ def _span_sum(cumulative, low, high):
 
 
 def crash_free_roads(values, dirty, history, horizon, stride):
-    """Window origins and the `[windows, roads]` mask of roads clean over the whole
-    lag-and-target span with an observed target."""
+    """Window origins and the `[windows, roads]` mask of roads clean over the whole window
+    with an observed target."""
     origins = np.arange(history - 1, values.shape[0] - horizon, stride, dtype=np.int64)
     if origins.size == 0:
         raise ValueError("speed history is shorter than one window")
@@ -143,8 +138,7 @@ def crash_free_roads(values, dirty, history, horizon, stride):
 
 
 def split_windows(count, gap):
-    """Chronological 70/15/15 with `gap` windows dropped at each boundary: windows
-    overlap at stride 1, so a random split would leak neighbouring targets."""
+    """Chronological 70/15/15 with `gap` windows dropped at each boundary."""
     train_end, val_end = int(count * 0.7), int(count * 0.85)
     splits = {
         "train": np.arange(0, train_end - gap),
@@ -166,22 +160,19 @@ def fitted_cells(reference):
 
 
 def matching_scales(stats, until=None):
-    """One spread per statistic, from the bins before `until`: a held-out comparison must
-    pass its training cut, so no later outcome sets how level trades against trend."""
+    """One spread per statistic, over the bins before `until`."""
     return [max(float(np.nanstd(stat[:until])), 1e-6) for stat in stats]
 
 
 def nearest_pre_event(candidates, origin, road, stats, spread, controls):
-    """The `controls` candidate origins nearest this road's pre-event level and trend.
-    Every candidate is compared on the statistics the event has (level alone when its
-    trend is unobserved), and one missing any of them is not a match: a missing term
-    must not count as a perfect one."""
+    """The `controls` candidates nearest the event on the statistics the event has; a
+    candidate missing any of them is not a match."""
     terms = [
         np.abs(stat[candidates, road] - stat[origin, road]) / scale
         for stat, scale in zip(stats, spread, strict=True)
         if np.isfinite(stat[origin, road])
     ]
-    if not terms:  # possible when matching reads an earlier span than eligibility did
+    if not terms:
         return candidates[:0]
     gap = np.sum(terms, axis=0)
     matched = np.isfinite(gap)
@@ -189,13 +180,13 @@ def nearest_pre_event(candidates, origin, road, stats, spread, controls):
 
 
 def control_finder(reference, fitted=None):
-    """`eligible(origin, road)`: control origins for a road in chronological order: same
-    slot of the week, at least history+horizon bins away, in bounds, crash-free over the
-    whole span, an observed target, and never a fitted target cell."""
+    """`eligible(origin, road)`: control origins in chronological order, at the same slot of
+    the week, at least history+horizon bins away, crash-free over the whole window, with an
+    observed target and no fitted target cell."""
     history, horizon = reference.history, reference.horizon
     slot = reference.slot.numpy()
     n_bins = len(slot)
-    order = np.argsort(slot, kind="stable")  # bins grouped by slot, chronological within
+    order = np.argsort(slot, kind="stable")
     bounds = np.searchsorted(slot[order], np.arange(WEEK_SLOTS + 1))
     dirty = np.cumsum(~reference.clean.numpy(), axis=0, dtype=np.int32)
     seen = np.cumsum(np.isfinite(reference.values.numpy()), axis=0, dtype=np.int32)
@@ -241,7 +232,7 @@ class Windows(Dataset):
         self.usable = torch.from_numpy(usable)
         self.exposure = None if exposure is None else torch.from_numpy(exposure)
         self.history, self.horizon = history, horizon
-        self.mean, self.std = 0.0, 1.0  # build_windows sets both from the training cells
+        self.mean, self.std = 0.0, 1.0  # set by build_windows
         self.num_roads = values.shape[1]
         self.num_features = len(FEATURES) + static.shape[1]
 
@@ -253,7 +244,7 @@ class Windows(Dataset):
         return other
 
     def factual(self):
-        """Every road scorable, so an exposure-conditioned head sees a gradient."""
+        """Every road scorable."""
         return self.at(
             self.origins.numpy(), np.ones((len(self.origins), self.num_roads), dtype=bool)
         )
@@ -269,8 +260,6 @@ class Windows(Dataset):
         lag = slice(t - self.history + 1, t + 1)
         lags = self.values[lag]
         future = self.values[t + 1 : t + 1 + self.horizon]
-        # A contaminated input is masked like a missing one, or a clean target would read
-        # a crashed neighbour through the graph.
         x_mask = torch.isfinite(lags) & self.clean[lag]
         y_seen = torch.isfinite(future)
         clock = self.clock[lag].unsqueeze(1)
@@ -300,9 +289,8 @@ def views(reference, frame):
 
 
 def build_windows(tables, cfg, label_exposure=False):
-    """Crash-free window sets and the road `edge_index`: the recent era split into
-    train/val/test, and each era of `cfg["extra_eras"]` whole under its own name. An era is
-    its own gap-free grid, so no window, crash wake or control spans two archives."""
+    """Window sets and the road `edge_index`: the recent era split into train, val and test,
+    and each era of `cfg["extra_eras"]` whole, on its own grid."""
     history, horizon, stride = cfg["history"], cfg["horizon"], cfg["stride"]
     segment_ids = np.sort(tables["segments"]["segment_id"].unique())
     edges = build_edge_index(tables["edges"], segment_ids)
@@ -313,7 +301,7 @@ def build_windows(tables, cfg, label_exposure=False):
         if list(frame.columns[1:]) != [str(segment) for segment in segment_ids]:
             raise ValueError(f"speeds-{era} is not on the study's road nodes")
         values, times = frame.iloc[:, 1:].to_numpy("float32"), pd.DatetimeIndex(frame["time"])
-        if cfg["drop_zero_speed"]:  # moves the inputs, normalisation and historical mean too
+        if cfg["drop_zero_speed"]:
             values = np.where(values == 0.0, np.nan, values).astype("float32")
         dirty = crash_cells(
             tables["crashes"], times, segment_ids, edges, cfg["exposure_hops"], horizon
@@ -331,10 +319,7 @@ def build_windows(tables, cfg, label_exposure=False):
         name: recent.at(recent.origins.numpy()[index], recent.usable.numpy()[index])
         for name, index in splits.items()
     }
-    # One normalisation for every condition, from the crash-free cells of the recent
-    # training period: later bins would leak, a crashed cell would make the fill value for
-    # a missing speed crash-depressed, and older eras would make expanded training differ
-    # from recent-only training in its preprocessing as well as its data.
+    # every condition: the crash-free cells of the recent training period
     cut = int(sets["train"].origins[-1]) + 1
     seen = recent.values.numpy()[:cut][recent.clean.numpy()[:cut]]
     seen = seen[np.isfinite(seen)]
@@ -356,12 +341,10 @@ def event_datasets(
     match_pre_event=True,
     max_gap=None,
 ):
-    """One row per eligible crash (origin = the last bin before it; crash-free observed
-    history; first report in its cell; at least one control) and one per (crash,
-    control) pair: the controls nearest on pre-crash level and trend from `stats`, or
-    a seeded random draw; with `held_out`, never a cell a forecaster was fitted on, and
-    the matching scales come from the bins up to the last training origin. `max_gap`
-    keeps only controls within that many bins of the crash."""
+    """One row per eligible crash (origin = the last bin before it) and one per (crash,
+    control) pair: the controls nearest in pre-event level and trend, or a seeded random draw.
+    With `held_out`, controls avoid fitted cells and the matching scales stop at the training
+    cut; `max_gap` bounds a control's distance from the crash in bins."""
     history, horizon = reference.history, reference.horizon
     values, clean = reference.values.numpy(), reference.clean.numpy()
     times, n_bins = reference.times, values.shape[0]
@@ -378,7 +361,7 @@ def event_datasets(
         origin = int(crash_bin) - 1
         if not known or origin - history + 1 < 0 or origin + horizon >= n_bins:
             continue
-        if (origin, int(road)) in seen:  # one disturbance observed once
+        if (origin, int(road)) in seen:
             continue
         lag = slice(origin - history + 1, origin + 1)
         if not clean[lag, road].all() or not np.isfinite(values[lag, road]).any():
@@ -393,7 +376,7 @@ def event_datasets(
             chosen = nearest_pre_event(candidates, origin, road, stats, spread, controls)
         else:
             chosen = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
-        if not len(chosen):  # unmatched, not given a worse match
+        if not len(chosen):
             continue
         shared = {
             "crash_record_id": record,

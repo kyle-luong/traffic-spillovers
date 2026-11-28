@@ -1,5 +1,4 @@
 #!/bin/bash
-# One arm, from the study's pinned source and the environment built beside it.
 set -euo pipefail
 stage=$1 out=$2 data=$3 device=$4
 cd "$out/src"

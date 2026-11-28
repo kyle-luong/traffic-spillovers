@@ -1,6 +1,5 @@
-"""Forecasters, training loop, metrics, per-cell residuals. Every learned model passes
-messages with GCN layers; on the empty graph a layer is a plain linear map, so `gcn` and
-`stgcn` there are the MLP and GRU baselines and differ from the graph models in edges only."""
+"""Forecasters, training loop, metrics and per-cell residuals. On the empty graph a GCN
+layer is a linear map, so `gcn` and `stgcn` there are the MLP and GRU."""
 
 import itertools
 import time
@@ -15,7 +14,6 @@ from torch_geometric.nn import GCNConv
 from traffic_spillovers.data import BIN_MINUTES
 from traffic_spillovers.events import EXPOSURES, WEEK_SLOTS
 
-# Frozen capacity and optimiser, never varied across arms.
 HIDDEN, LAYERS, DROPOUT, LR, WEIGHT_DECAY, BATCH = 64, 2, 0.1, 1e-3, 1e-4, 64
 CAPACITY = dict(
     hidden=HIDDEN,
@@ -32,7 +30,6 @@ def on_device(batch, device):
 
 
 def masked_error(pred, y, mask):
-    # selected, not multiplied: a NaN at a masked-out cell must not poison the sum
     return torch.where(mask, pred - y, torch.zeros((), dtype=pred.dtype))
 
 
@@ -126,8 +123,7 @@ class SpatioTemporal(nn.Module):
 
 
 class TreatmentAware(Forecaster):
-    """One head per exposure state; only the factual head is supervised, so a difference
-    between heads is a model contrast, not an effect."""
+    """One head per exposure state; only the factual head is supervised."""
 
     def __init__(self, data):
         super().__init__(data)
@@ -159,12 +155,9 @@ def predict(model, batch, edge_index):
 
 
 def fit(model, sets, edge_index, epochs, patience, device, steps=None):
-    """The model at its best validation epoch, and what training it took. An epoch is one
-    shuffled pass and training stops after `patience` epochs without improvement. With
-    `steps`, an epoch is instead exactly that many minibatches drawn by cycling the
-    shuffled windows, reshuffled every pass, and none is skipped: two training sets of
-    any size then get the same number of optimiser updates."""
-    # `updates` were taken in all; the model returned is the one after `best_updates`.
+    """The model at its best validation epoch, and the epochs, updates and examples taken.
+    With `steps`, every epoch is exactly that many minibatches, cycling the shuffled windows,
+    and early stopping is off."""
     record = {"epochs": 0, "best_epoch": 0, "updates": 0, "best_updates": 0, "examples": 0}
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"]), record

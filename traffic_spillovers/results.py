@@ -53,7 +53,7 @@ CARRIED = (
     "control_weeks",
     "drop_zero_speed",
 )
-#: what paired arms are compared on, all MAE in mph on the cells an arm's estimators share
+#: MAE in mph on the cells an arm's estimators share
 METRICS = (
     "forecast_mae",
     "raw_mae_all",
@@ -76,7 +76,7 @@ def code_version():
 
 
 def data_version(root):
-    """The digest of `provenance.json`, which lists every fetched file's rows and checksum."""
+    """SHA-256 of `provenance.json`."""
     return hashlib.sha256((root / "provenance.json").read_bytes()).hexdigest()
 
 
@@ -88,9 +88,8 @@ def rows_in(path):
 
 
 def complete(root, stage, task, stages):
-    """The one test of done, for the report and for resubmission alike: the arm's marker,
-    a summary written at this revision on this preparation, and every file it lists, the
-    required ones among them, present at the row count it recorded."""
+    """Whether an arm is done: its marker, a summary at this revision and preparation, and
+    every file it lists, the required ones among them, at the recorded row count."""
     action, _, arms = stages[stage]
     folder = root / arms[task]["name"]
     if not (root / ".done" / f"{stage}-{task}").is_file():
@@ -99,14 +98,14 @@ def complete(root, stage, task, stages):
         record = json.loads((folder / "summary.json").read_text())
         same = (record["code"], record["data"]) == (code_version(), data_version(root))
         found = {name: rows_in(folder / name) for name in record["rows"]}
-    except (OSError, ValueError, KeyError):  # missing, unreadable or another format
+    except (OSError, ValueError, KeyError):
         return False
     return same and found == record["rows"] and set(FILES[action]) <= set(found)
 
 
 def graph_audit(graphs, num_roads):
-    """Each message-passing graph against the road graph `real`: size, reciprocity,
-    degrees, weak components, and how its arcs and the undirected road links overlap."""
+    """Each message-passing graph's size, reciprocity, degrees, weak components and overlap
+    with the undirected road links."""
     links = {tuple(sorted(arc)) for arc in zip(*graphs["real"].tolist(), strict=True)}
     rows = []
     for name, edges in graphs.items():
@@ -140,9 +139,8 @@ def graph_audit(graphs, num_roads):
 
 
 def exposure_support(data, level):
-    """Cells that supervise an exposure-conditioned head (every observed target of every
-    training window) by exposure state, step, six-hour block and whether the road's
-    pre-event `level` is below its own training median; `share` is of all such cells."""
+    """Observed training targets by exposure state, step, six-hour block and whether the
+    road's pre-event `level` is below its training median."""
     values, labels, origins = data.values.numpy(), data.exposure.numpy(), data.origins.numpy()
     typical = np.nanmedian(values[: origins[-1] + 1], axis=0)
     speed = np.where(np.isfinite(level[origins]), level[origins] < typical, 2)
@@ -173,7 +171,7 @@ def exposure_support(data, level):
 
 
 def coverage_funnel(audit, data, segment_ids, edge_index, events):
-    """Crashes surviving each filter; the last two rows are nested within the analysis sample."""
+    """Crashes surviving each filter; the last two rows are within the analysis sample."""
     matched = audit.loc[audit["match_status"] == "matched"].copy()
     matched["crash_time"] = pd.to_datetime(matched["crash_time"])
     matched["segment_id"] = matched["segment_id"].astype("int64")
@@ -221,7 +219,6 @@ def coverage_funnel(audit, data, segment_ids, edge_index, events):
 
 
 def monthly_coverage(data, crashes, events, controls):
-    """Coverage, matched crashes and control supply by calendar month."""
     observed = np.isfinite(data.values.numpy())
     month = pd.PeriodIndex(data.times, freq="M")
     table = pd.DataFrame(
@@ -269,8 +266,7 @@ def monthly_coverage(data, crashes, events, controls):
 
 
 def stacked(root, arms, name):
-    """One per-arm table over the arms given; the arm, its settings and whether it trained
-    on the recent era alone or on every era become columns."""
+    """One per-arm table over `arms`, with the arm, its settings and its training condition."""
     frames = []
     for arm in arms:
         settings = json.loads((root / arm / "summary.json").read_text())["settings"]
@@ -281,10 +277,8 @@ def stacked(root, arms, name):
 
 
 def arm_metrics(recovery):
-    """One row per arm and scenario on the cells its estimators share: held-out forecast
-    error; `raw_*`, the forecaster's error on the effect cells, which is exactly the raw
-    residual's error; `corrected_*`, the matched-corrected effect error overall and per
-    ring. `keys` signs those cells."""
+    """One row per arm and scenario on the cells its estimators share: forecast MAE, raw
+    residual MAE and corrected MAE overall and per ring. `keys` signs the cells."""
     keys = ["arm", "training", "equal_updates", "model", "graph_ablation", "graph_seed"]
     keys += ["seed", "scenario"]
     rows = recovery[
@@ -305,8 +299,7 @@ def arm_metrics(recovery):
 
 def paired(table, reference, on, name, required):
     """Each row beside the `reference` row sharing `on`; `_vs_{name}` is the row minus it.
-    A pair is refused unless both were scored on exactly the same cells: as many, with
-    the same signature. With `required`, every row must have its pair."""
+    Rows scored on other cells are refused; with `required`, every row must have its pair."""
     other = table.loc[reference, [*on, "keys", "cells", *METRICS]]
     table = table.merge(other, on=on, how="left", suffixes=("", f"_{name}"), validate="m:1")
     keys, cells = table[f"keys_{name}"], table[f"cells_{name}"]
@@ -321,9 +314,8 @@ def paired(table, reference, on, name, required):
 
 
 def topology_summary(table):
-    """Per message-passing graph, scenario and metric. `sd_training` is the spread over
-    training seeds on one graph; `sd_graph` the spread over the ten relabellings at one
-    seed. Ten relabellings cannot reach a rank p-value under 1/11."""
+    """Per message-passing graph, scenario and metric: `sd_training` is the spread over seeds
+    on one graph, `sd_graph` the spread over relabellings at one seed."""
     rows = []
     for (graph, scenario), runs in table.groupby(["graph_ablation", "scenario"]):
         for metric in METRICS:
@@ -348,10 +340,7 @@ def topology_summary(table):
 
 
 def topology_figure(table, path):
-    """GCN error on each message-passing graph minus the road graph's at the same training
-    seed, B0, same cells. A marker is one training seed or one relabelling. The directed
-    graphs are sparser than the road graph, so read downstream against upstream for
-    direction."""
+    """GCN error on each message-passing graph minus the road graph's at the same seed, B0."""
     runs = table[table["scenario"] == "B0"]
     graphs = {
         "none": "self-only",
@@ -384,11 +373,11 @@ def topology_figure(table, path):
 
 
 def calibration_table(root, arms):
-    """The exposure heads beside the residual GCN, all trained on the recent era with the
-    same inputs, and a zero-effect predictor, on the cells all of them share at each seed
-    and scenario. The heads learn from crash-affected outcomes as well, the residual
-    model from crash-free ones only, so this compares estimators, not graphs."""
+    """The exposure heads beside the residual GCN and a zero-effect predictor, on the cells
+    they all share."""
     cells = pd.concat([pd.read_parquet(root / arm / "cells.parquet") for arm in arms])
+    if (cells.groupby(causal.CELL)[["origin", "hop", "true_effect"]].nunique() > 1).any(axis=None):
+        raise ValueError("the arms disagree on a shared cell's origin, ring or injected effect")
     cells["model"] += "/" + cells["graph"]
     truth = cells.drop_duplicates(causal.CELL).drop(
         columns=["model", "estimator", "estimated_effect"]
@@ -397,9 +386,8 @@ def calibration_table(root, arms):
 
 
 def calibration_figure(table, path):
-    """Left: mean estimated against mean realised effect per size bin under B0. Right: the
-    estimate on rings whose true effect is zero under B1. Shared cells, mean over seeds,
-    bars the spread over seeds."""
+    """Left: estimated against realised effect per size bin under B0. Right: estimates on
+    rings with zero true effect under B1. Means over seeds, bars their spread."""
     rows = table[table["support"] == "common"]
     series = (
         ("treatment/real", "exposure-head"),
@@ -445,10 +433,8 @@ def calibration_figure(table, path):
 
 
 def event_study_figure(trajectory, cohort, placebo, path):
-    """Per ring of the undirected road graph: crash-minus-control speed change over the two
-    hours before and the hour after. Before zero the curve is descriptive, since each
-    window's level is those bins' own mean and the matching read them; the squares are the
-    placebo of the arm whose matching never read the last three bins."""
+    """Per ring, crash-minus-control speed change from two hours before to one after, with
+    the held-out placebo as squares."""
     hops = sorted(trajectory["hop"].unique())
     figure, axes = plt.subplots(1, len(hops), figsize=(3.2 * len(hops), 3.2), squeeze=False)
     for axis, hop in zip(axes[0], hops, strict=True):
@@ -490,10 +476,8 @@ def event_study_figure(trajectory, cohort, placebo, path):
 
 
 def robustness_table(root, arms):
-    """Whole-hour effect per ring for each event-study arm: the nominal event-level
-    interval, block-bootstrap intervals by crash road and by week (two separate
-    sensitivities), the effect without the crash bin, on crashes within 25 m, and the
-    arm's mean placebo."""
+    """Whole-hour effect per ring for each event arm: nominal and block-bootstrap intervals,
+    the effect without the crash bin and within 25 m, and the mean placebo."""
     rows = []
     for arm in arms:
         hour = pd.read_csv(root / arm / "effect_uncertainty.csv")
@@ -514,11 +498,8 @@ def robustness_table(root, arms):
 
 
 def collect(root, out, stages):
-    """The result index, stacked tables and figures, built beside `out` and swapped in
-    whole; if the swap fails the report that was there stays. Only arms `complete`
-    accepts count, so nothing from another revision or preparation is ever stacked. A
-    table built from some of its arms is `partial`; a figure is drawn only from complete
-    stages, and then every comparison it pairs must find its pair."""
+    """The result index, stacked tables and figures from complete arms, built beside `out`
+    and installed whole. A table from some of its arms is `partial`; a figure needs them all."""
     root, out = Path(root), Path(out)
     have = {
         stage: [arm["name"] for task, arm in enumerate(arms) if complete(root, stage, task, stages)]
@@ -555,15 +536,12 @@ def collect(root, out, stages):
         forecast.to_csv(building / "forecast.csv", index=False)
         error = forecast[["arm", "mae"]].rename(columns={"mae": "forecast_mae"})
         metrics = arm_metrics(stacked(root, names, "effect_recovery.csv").merge(error, on="arm"))
-        # every arm of one seed draws the same events and controls
         injected = stacked(root, names, "synthetic_audit.csv")
         injected = injected.drop_duplicates(["scenario", "seed", "estimator"])
         injected.drop(columns=["arm", "training", *CARRIED[1:]]).to_csv(
             building / "synthetic_audit.csv", index=False
         )
 
-    # Expanded against recent-only training at the same seed, once under the fixed-epoch
-    # protocol, where more windows are also more updates, and once at equal updates.
     names, total = finished(EXPANSION)
     every = note("expansion.csv", names, total)
     if names:
@@ -612,7 +590,7 @@ def collect(root, out, stages):
         cohort = root / "event/matched/effect_fixed_cohort.csv"
         event_study_figure(
             pd.read_csv(root / "event/matched/pre_trajectory.csv"),
-            pd.read_csv(cohort) if cohort.stat().st_size > 1 else None,  # empty: no fixed cohort
+            pd.read_csv(cohort) if cohort.stat().st_size > 1 else None,
             pd.read_csv(root / "event/holdout-pretrend/pre_trends.csv"),
             building / "fig_event_study.png",
         )

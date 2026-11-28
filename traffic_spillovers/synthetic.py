@@ -1,5 +1,5 @@
-"""Known disruptions injected into real held-out crash-free windows from `origin + 1`, so
-the inputs stay untreated; `truth` is the effect realised after the 0 mph floor."""
+"""Known slowdowns injected into held-out crash-free windows from `origin + 1`; `truth` is
+the effect realised after the 0 mph floor."""
 
 import numpy as np
 import pandas as pd
@@ -17,13 +17,13 @@ def effect_profile(shape, horizon, duration):
 
 def inject(reference, edge_index, cfg):
     """Slowdowns of `magnitude` mph on a usable road and `hop_decay ** hop` of it on each
-    exclusive ring (a zero ring is still labelled), spans disjoint; fewer on a short split."""
+    exclusive ring, with disjoint spans; a zero ring is still labelled."""
     rng = np.random.default_rng(cfg["seed"])
     untreated = reference.values.numpy()
     values = untreated.copy()
     history, horizon = reference.history, reference.horizon
     observed = np.isfinite(untreated)
-    clean = reference.clean.numpy()  # a ring road may carry a real crash the event road did not
+    clean = reference.clean.numpy()
     origins = reference.origins.numpy()
     profile = effect_profile(cfg["shape"], horizon, cfg["duration"])
     rings = hop_rings(edge_index, reference.num_roads, cfg["hops"])
@@ -101,10 +101,8 @@ def treated_windows(reference, values, events, truth):
 
 
 def matched_controls(reference, events, truth, fitted, controls, seed, stats, scales=None):
-    """Untreated control origins for every disruption road, never a fitted cell: a seeded
-    random draw among the eligible, or with `scales` those closest on the road's pre-event
-    level and trend (the real-crash rule). `stats` come from the untreated series and
-    `scales` from its training period."""
+    """Control origins for every disruption road, never a fitted cell: a seeded random draw,
+    or with `scales` those nearest in pre-event level and trend."""
     eligible = control_finder(reference, fitted)
     rng = np.random.default_rng(seed)
     origin_of = dict(zip(events["event_id"], events["origin"], strict=True))

@@ -1,4 +1,4 @@
-"""Effect estimators; hop rings are exclusive.
+"""Effect estimators. Hop rings are exclusive, and
 did = (crash road after - its pre level) - (control road after - its pre level)."""
 
 import copy
@@ -33,12 +33,8 @@ def arm_table(
     steps=None,
     buses=None,
 ):
-    """Speed minus the window's own pre-event level per ring road and step, for roads with
-    a crash-free observed pre span; `other_crash` flags a second report within one hop.
-    `steps` are bins relative to the origin, the horizon by default; zero and below are
-    the pre-event bins the level itself was taken over. Beside it, per ring and step, how
-    many eligible cells were observed, how many of those read exactly zero and, given the
-    `[bins, roads]` bus counts, how many rested on one bus and the buses behind them all."""
+    """Per ring road and step, speed minus the window's pre-event level; `other_crash` marks
+    another crash reported within `hops` in the post bins. `steps` are relative to the origin."""
     values, clean = reference.values.numpy(), reference.clean.numpy()
     history, horizon = reference.history, reference.horizon
     steps = np.arange(1, horizon + 1) if steps is None else steps
@@ -46,7 +42,9 @@ def arm_table(
     levels = stats[0]
     near_reports = None
     if reported is not None:
-        near_reports = reported.astype(np.int32) @ neighbourhood(edge_index, reference.num_roads, 1)
+        near_reports = reported.astype(np.int32) @ neighbourhood(
+            edge_index, reference.num_roads, hops
+        )
 
     rows = []
     for event_id, road, origin in zip(
@@ -68,8 +66,7 @@ def arm_table(
                 second = False
                 if near_reports is not None:
                     hits = near_reports[post, other].copy()
-                    if hop <= 1:  # the index crash's own report is the treatment
-                        hits[0] -= 1
+                    hits[0] -= 1  # the index crash, reported in the first post bin
                     second = bool((hits > 0).any())
                 rows.append((event_id, origin, other, hop, second))
     table = pd.DataFrame(rows, columns=["event_id", "origin", "road", "hop", "other_crash"])
@@ -105,9 +102,8 @@ def event_study(
     buses=None,
     placebo=False,
 ):
-    """DiD cells (controls averaged within the cell), availability by arm, drops per hop.
-    In a `placebo` the post bins precede the crash, so a crash arm road must be clean there
-    too, like a control."""
+    """DiD cells, availability by arm, and cells without a control per hop. In a `placebo`
+    the post bins precede the crash, so crash-arm roads must be clean there too."""
     crash_arm, crash_seen = arm_table(
         reference, events, edge_index, hops, stats, reported, placebo, steps, buses
     )
@@ -134,8 +130,7 @@ def event_study(
 
 
 def summarise(did, by=("hop", "minutes")):
-    """Per `by` group with event-clustered 95% intervals: cells are averaged within an
-    event first, so `events` is the sample size, not `n`. `by=("hop",)` is the whole hour."""
+    """Event-clustered 95% intervals: cells are averaged within an event first."""
     by = list(by)
     per_event = did.groupby([*by, "event_id"], as_index=False)["did"].mean()
     rows = []
@@ -157,11 +152,8 @@ def summarise(did, by=("hop", "minutes")):
 
 
 def interval_sensitivity(did, events, draws, seed):
-    """`summarise`'s nominal intervals (block `event`) beside percentile intervals from
-    resampling whole blocks of events: every crash on one crash road, or every crash in
-    one calendar week. Rows without `minutes` are the whole hour. The two are separate
-    sensitivities to repeated-road and to shared-week dependence, not a joint two-way
-    clustering, and neither identifies anything."""
+    """Nominal intervals beside block-bootstrap intervals resampling crash roads or
+    calendar weeks. Rows without `minutes` are the whole hour."""
     crash = events.set_index("event_id")
     blocks = {"road": crash["road"], "week": crash["crash_time"].dt.to_period("W")}
     rng = np.random.default_rng(seed)
@@ -193,7 +185,7 @@ def interval_sensitivity(did, events, draws, seed):
 
 
 def fixed_cohort(did):
-    """Events observed at every (hop, step), so a distance profile is read on one event set."""
+    """Events observed at every (hop, step)."""
     wanted = did.groupby(["hop", "minutes"]).ngroups
     seen = did.groupby("event_id")[["hop", "minutes"]].apply(
         lambda g: len(g.drop_duplicates()), include_groups=False
@@ -202,7 +194,7 @@ def fixed_cohort(did):
 
 
 def pre_trends(reference, events, controls, edge_index, hops, leads):
-    """Placebo DiD cells on the `leads` bins before each event, from a shortened history."""
+    """Placebo DiD cells on the `leads` bins before each event."""
     shifted = copy.copy(reference)
     shifted.history, shifted.horizon = reference.history - leads, leads
     stats = pre_event_stats(reference.values.numpy(), shifted.history)
@@ -218,8 +210,7 @@ def pre_trends(reference, events, controls, edge_index, hops, leads):
 
 
 def pre_event_balance(events, controls, stats):
-    """Per event: the crash road's pre-event level and trend, and its controls' means. The
-    controls are the same road at other times, so static road attributes cannot differ."""
+    """Per event, the crash road's pre-event level and trend and its controls' means."""
     frames = []
     for arm, frame in (("crash", events), ("control", controls)):
         at = (frame["origin"].to_numpy(), frame["road"].to_numpy())
@@ -231,11 +222,10 @@ def pre_event_balance(events, controls, stats):
 
 
 def covariate_balance(balance):
-    """Arm differences over events; read `gap` in mph against the effect, not `std_diff`
-    against 0.1."""
     rows = []
     for name in ("pre_level", "pre_trend"):
-        a, b = balance[f"{name}_crash"].dropna(), balance[f"{name}_control"].dropna()
+        pairs = balance[[f"{name}_crash", f"{name}_control"]].dropna()
+        a, b = pairs.iloc[:, 0], pairs.iloc[:, 1]
         pooled = np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
         rows.append(
             {
@@ -244,18 +234,15 @@ def covariate_balance(balance):
                 "control_mean": float(b.mean()),
                 "gap": float(a.mean() - b.mean()),
                 "std_diff": float((a.mean() - b.mean()) / pooled) if pooled else None,
-                "n_crash": int(a.size),
-                "n_control": int(b.size),
+                "events": len(pairs),
             }
         )
     return pd.DataFrame(rows)
 
 
 def placebo_corrected(event, control, events, controls):
-    """Per step: each crash's mean residual minus its own controls' mean residual, over
-    crashes observed in both arms; the interval is over those pairs. `event` and
-    `control` are residual cells by window, joined here to every crash a window belongs
-    to: two crashes on one road may share a control week."""
+    """Per step, each crash's mean residual minus its controls' mean residual, over crashes
+    observed in both arms. Residual cells are by window; a control window may serve two crashes."""
     keys = ["origin", "road"]
     event = event.merge(events[[*keys, "crash_record_id"]], on=keys)
     control = control.merge(controls[[*keys, "crash_record_id"]], on=keys)
@@ -282,7 +269,7 @@ def placebo_corrected(event, control, events, controls):
 
 
 def control_corrected(event, control, pairs):
-    """Per-cell residual minus its matched controls' mean residual; no control, no cell."""
+    """Per-cell residual minus its matched controls' mean residual."""
     bias = (
         pairs.merge(control, on=["origin", "road"])
         .groupby(["event_id", "road", "minutes"], as_index=False)["effect"]
@@ -295,16 +282,13 @@ def control_corrected(event, control, pairs):
 
 
 def cell_signature(cells):
-    """SHA-256 of the cells and their injected truth in sorted order: two tables give the
-    same one exactly when they hold the same cells with the same rings and realised
-    effects, whatever their row order."""
+    """SHA-256 of the sorted cells with their origin, ring and true effect."""
     rows = cells[[*CELL, "origin", "hop", "true_effect"]].sort_values([*CELL, "origin"])
     return hashlib.sha256(rows.to_csv(index=False, header=False).encode()).hexdigest()
 
 
 def common_cells(cells, by):
-    """The cells every `by` variant estimated, per scenario and seed: the exact intersection
-    of event-road-step cells, so the variants are compared on one support."""
+    """The cells every `by` variant estimated, per scenario and seed."""
     variant = cells.groupby(by, sort=False).ngroup()
     have = variant.groupby([cells[name] for name in CELL]).transform("nunique")
     want = variant.groupby([cells["scenario"], cells["seed"]]).transform("nunique")
@@ -312,11 +296,8 @@ def common_cells(cells, by):
 
 
 def recovery(cells, by):
-    """Effect recovery per `by` group, which must hold one scenario and seed so an event is
-    one event. `_cell` columns weight every cell equally; `_event` columns average within
-    an event first, so an event with many ring roads counts once. `slope` regresses the
-    estimate on the truth over cells: 1 is calibrated, 0 ignores the realised size.
-    `keys` is the cells' signature, so two rows are comparable only when it agrees."""
+    """Recovery per `by` group, which must fix scenario and seed. `_cell` weights cells
+    equally, `_event` averages within an event first; `slope` regresses estimate on truth."""
     error = cells["estimated_effect"] - cells["true_effect"]
     cells = cells.assign(error=error, absolute=error.abs(), square=error**2)
     columns = ["true_effect", "estimated_effect", "error", "absolute"]
@@ -351,9 +332,8 @@ def recovery(cells, by):
 
 
 def recovery_table(cells, truth):
-    """Recovery of every (model, estimator) and of a zero-effect predictor, pooled and by
-    ring, step and realised size, on each estimator's own cells (`native`) and on the
-    cells all of them share (`common`)."""
+    """Recovery of each (model, estimator) and a zero-effect predictor, pooled and by ring,
+    step and size, on each estimator's own cells (`native`) and on the shared cells (`common`)."""
     zero = truth.assign(model="zero", estimator="zero", estimated_effect=0.0)
     scored = pd.concat([cells, zero], ignore_index=True)
     scored["magnitude"] = pd.cut(

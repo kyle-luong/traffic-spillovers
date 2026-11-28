@@ -9,14 +9,13 @@ mode=${1:-}
 case $mode in "" | --preflight | --resume) ;; *) echo "usage: $0 [--preflight | --resume]" >&2; exit 1 ;; esac
 DATA_DIR=${DATA_DIR:-/scratch/$USER/traffic-spillovers/data}
 OUT_DIR=${OUT_DIR:-/scratch/$USER/traffic-spillovers/outputs}
-[[ $DATA_DIR == /* ]] || DATA_DIR=$PWD/$DATA_DIR   # jobs start in another directory
+[[ $DATA_DIR == /* ]] || DATA_DIR=$PWD/$DATA_DIR
 [[ $OUT_DIR == /* ]] || OUT_DIR=$PWD/$OUT_DIR
 ACCOUNT=ml_at_uva
 CPU="--partition=standard --cpus-per-task=4 --time=04:00:00"               # default memory, 9 GB a core
-PREPARE="--partition=standard --cpus-per-task=4 --mem=32G --time=48:00:00"   # mostly day-sized downloads
+PREPARE="--partition=standard --cpus-per-task=4 --mem=32G --time=48:00:00"
 GPU="--partition=interactive --gres=gpu:rtx_3090:1 --cpus-per-task=4 --mem=32G --time=12:00:00"
 REPORT="--partition=standard --cpus-per-task=1 --time=00:30:00"
-# The costliest arm of each is listed first, so the preflight measures it at full size.
 PREFLIGHT="prepare forecast expansion event report"
 
 command -v uv > /dev/null || module load uv/0.13.5
@@ -32,15 +31,10 @@ else
     git -C "$(git rev-parse --show-toplevel)" archive "HEAD:$(git rev-parse --show-prefix)" | tar -x -C "$OUT_DIR/src"
     echo "$revision" > "$OUT_DIR/src/REVISION"
 fi
-# The snapshot's own environment from its lockfile; a no-op once complete, so an
-# interrupted first sync is finished here and jobs never touch uv.
 uv sync --locked --project "$OUT_DIR/src"
 
-# One line per stage in study order, report last: its shape and the tasks the study's
-# own completion check does not accept. Every stage runs as an array of those tasks.
-# Everything waits for preparation to succeed. Each GPU stage also waits for the one
-# before it to end, however it ended, and runs two tasks at a time, so the study never
-# holds more than two GPUs. The report waits for everything else to end.
+# `pending` prints each stage, report last, with its shape and incomplete tasks. Each GPU
+# stage waits for the previous one to end and runs two tasks at a time.
 prepare="" gpu="" every=""
 while read -r stage shape tasks; do
     if [[ $mode == --preflight ]]; then

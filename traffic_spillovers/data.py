@@ -20,17 +20,14 @@ import pyarrow.dataset as ds
 FREQ = "10min"
 BIN_MINUTES = 10
 PORTAL = "https://data.cityofchicago.org/resource"
-#: The two Traffic Tracker archives and the whole days each serves. They share segment
-#: ids, schema and Chicago local timestamps; nothing was published between them.
+#: the two Traffic Tracker archives and the whole days each serves
 ARCHIVES = (
     ("sxs8-h27x", date(2018, 3, 1), date(2023, 9, 8)),
     ("4g9f-3jbs", date(2024, 6, 11), date(2026, 5, 1)),
 )
 CRASHES = "85ca-t3if"
-LIMIT = 10_000_000  # rows a request may return; a day of speeds is about 150 thousand
-#: kind -> the timestamp column, the columns fetched, and the span of one request: the
-#: older speed archive answers a day in seconds and a week in minutes; a month of crashes
-#: is about ten thousand records.
+LIMIT = 10_000_000  # rows a request may return
+#: kind -> timestamp column, columns fetched, span of one request
 SOURCES = {
     "speeds": ("time", "time,segment_id,speed,bus_count", "D"),
     "crashes": (
@@ -40,7 +37,7 @@ SOURCES = {
         "MS",
     ),
 }
-TABLES = ("crashes", "segments", "edges", "directed_edges")  # beside one speed grid per era
+TABLES = ("crashes", "segments", "edges", "directed_edges")
 
 
 def _get(url, destination):
@@ -52,7 +49,7 @@ def _get(url, destination):
             with urllib.request.urlopen(request, timeout=300) as response, part.open("wb") as out:
                 shutil.copyfileobj(response, out)
             break
-        except (OSError, http.client.HTTPException) as error:  # 5xx, 429, dropped connections
+        except (OSError, http.client.HTTPException) as error:
             code = getattr(error, "code", 500)
             if attempt == 4 or (code < 500 and code != 429):
                 raise
@@ -75,8 +72,8 @@ def archive(start, end):
 
 
 def partitions(kind, start, end):
-    """The dataset and one `(file stem, filter)` per request: half-open spans that tile
-    `[start, end)`, cut at every midnight for speeds and at every month start for crashes."""
+    """The dataset and one `(file stem, filter)` per request; the half-open spans tile
+    `[start, end)`."""
     column, _, step = SOURCES[kind]
     dataset = archive(start, end) if kind == "speeds" else CRASHES
     inner = pd.date_range(start, end, freq=step).date
@@ -88,9 +85,8 @@ def partitions(kind, start, end):
 
 
 def fetch(kind, start, end, data_dir):
-    """Every partition's rows and, beside them, the portal's own count of the same query.
-    A file, cached or new, stands only if it ends on a whole row and holds exactly the
-    counted rows; otherwise both are fetched once more, and a second mismatch is an error."""
+    """Every partition's rows and the portal's count of the same query, fetched again once if
+    they disagree."""
     dataset, wanted = partitions(kind, start, end)
     folder = data_dir / "chunks"
     folder.mkdir(parents=True, exist_ok=True)
@@ -115,8 +111,8 @@ def fetch(kind, start, end, data_dir):
 
 
 def fetch_identity(start, end, data_dir):
-    """How the archive described every segment in the midday hour of a span's first day,
-    of each quarter's first day and of its last day."""
+    """Each segment's description in the midday hour of the span's first day, of each
+    quarter start and of its last day."""
     dataset = archive(start, end)
     path = data_dir / "chunks" / f"{dataset}_identity_{start}_{end}.csv"
     if not path.is_file():
@@ -134,10 +130,9 @@ def fetch_identity(start, end, data_dir):
 
 
 def install(staged, destination):
-    """Move a finished `staged` directory to `destination`; if the move fails, whatever
-    was there before stays, and it is deleted only once the new one is in place."""
+    """Replace `destination` with `staged`, keeping the old copy until the move succeeds."""
     previous = destination.with_name(destination.name + ".previous")
-    if previous.exists() and not destination.exists():  # an earlier install was killed midway
+    if previous.exists() and not destination.exists():
         previous.rename(destination)
     shutil.rmtree(previous, ignore_errors=True)
     if destination.exists():
@@ -162,7 +157,7 @@ def _timestamps(values):
 
 
 def csv_to_parquet(sources, destination, kind, window):
-    """Stream CSVs into `date=` partitions, staged so a failure leaves an existing set intact."""
+    """Stream CSVs into `date=` partitions in a staged directory, then install it."""
     time_column = "time" if kind == "speeds" else "crash_date"
     rows, digests = dict.fromkeys((s.name for s in sources), 0), {}
     options = ds.ParquetFileFormat().make_write_options(compression="zstd")
@@ -172,7 +167,7 @@ def csv_to_parquet(sources, destination, kind, window):
         staged = Path(tmp) / "dataset"
         staged.mkdir()
         for source in sources:
-            span = source.stem.split("_")[1:]  # the request's own [first, last)
+            span = source.stem.split("_")[1:]  # [first, last) of the request
             with pd.read_csv(source, dtype=str, chunksize=500_000) as reader:
                 for batch, frame in enumerate(reader):
                     frame.columns = frame.columns.str.strip().str.lower()
@@ -187,7 +182,7 @@ def csv_to_parquet(sources, destination, kind, window):
                     if kind == "speeds":
                         frame["segment_id"] = pd.to_numeric(frame["segment_id"]).astype("int64")
                         speed = pd.to_numeric(frame["speed"], errors="coerce")
-                        # -1 at the source is no estimate, kept apart from a reported zero
+                        # -1 at the source: no estimate
                         frame["speed"] = speed.where(speed >= 0).astype("float32")
                         frame["bus_count"] = pd.to_numeric(frame["bus_count"]).astype("int16")
                         types |= {
@@ -219,7 +214,7 @@ def csv_to_parquet(sources, destination, kind, window):
                     rows[source.name] += len(frame)
             if rows[source.name] != int(pd.read_csv(source.with_suffix(".count")).iloc[0, 0]):
                 raise ValueError(f"{source.name}: {rows[source.name]} rows, not the portal's count")
-            with source.open("rb") as handle:  # so a later fetch shows whether the portal changed
+            with source.open("rb") as handle:
                 digests[source.name] = hashlib.file_digest(handle, "sha256").hexdigest()
         manifest = {
             "kind": kind,
@@ -233,15 +228,14 @@ def csv_to_parquet(sources, destination, kind, window):
 
 
 def dataset_manifest(path, kind, window):
-    """The manifest, checked for kind and window, a conversion of exactly the window's
-    partitions, and as many rows on disk, from the Parquet metadata, as were converted."""
+    """The conversion manifest, if it holds exactly the window's partitions and as many
+    Parquet rows as it converted."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
     manifest = json.loads(record.read_text())
     if (manifest.get("kind"), manifest.get("window")) != (kind, list(window)):
         raise ValueError(f"{path}: not a {kind} conversion for {window}: {manifest}")
-    # a partition may hold no rows, but only if the portal counted none
     wanted = {f"{stem}.csv" for stem, _ in partitions(kind, *window)[1]}
     if set(manifest["rows_by_source"]) != wanted:
         absent = sorted(wanted ^ set(manifest["rows_by_source"]))
@@ -255,7 +249,6 @@ def dataset_manifest(path, kind, window):
 
 
 def ensure_datasets(eras, crash_window, data_dir):
-    """Fetch and convert what is not already whole: one speed dataset per era, one of crashes."""
     wanted = {f"speeds-{era}": ("speeds", window) for era, window in eras.items()}
     wanted["crashes"] = ("crashes", crash_window)
     manifests = {}
@@ -272,7 +265,7 @@ def ensure_datasets(eras, crash_window, data_dir):
 
 def load_speed_dataset(path, window):
     start, end = (pd.Timestamp(edge) for edge in window)
-    selection = (  # whole date partitions pruned before the timestamp filter
+    selection = (
         (ds.field("date") >= start.date().isoformat())
         & (ds.field("date") <= end.date().isoformat())
         & (ds.field("timestamp") >= start.to_pydatetime())
@@ -298,12 +291,9 @@ def load_tables(path, eras, prefixes=("speeds",)):
 
 
 def align_grid(rows, segment_ids, window):
-    """Speeds and bus counts as `[bins, roads]` frames on the 10-minute grid of the era's
-    `[start, end)` in the source's Chicago local time, NaN where nothing was reported, and
-    what the source repeated on the study's roads. A cell is the mean of its estimates, so
-    row order cannot matter and a record without an estimate (-1 at the source) never
-    dilutes one. The hour skipped each spring is simply unreported; the source carries no
-    second copy of the hour repeated each autumn."""
+    """Speeds and bus counts as `[bins, roads]` frames on the era's 10-minute grid in Chicago
+    local time, NaN where unreported, and counts of what the source repeated. A cell is the
+    mean of its estimates."""
     times = pd.date_range(*window, freq=FREQ, inclusive="left")
     road = np.minimum(np.searchsorted(segment_ids, rows["segment_id"]), len(segment_ids) - 1)
     known = segment_ids[road] == rows["segment_id"].to_numpy()
@@ -340,13 +330,12 @@ def align_grid(rows, segment_ids, window):
 
 
 def source_audit(rows):
-    """Per month of one era, as the source reported it: rows, segments, the share without
-    an estimate (-1 at the source), the share at exactly zero, the mean of the rest, and
-    how many buses stood behind an estimate."""
+    """Per month: rows, segments, share without an estimate, share at zero, mean speed and
+    buses behind an estimate."""
     valid = rows["speed"].notna()
     frame = pd.DataFrame(
         {
-            "month": rows["timestamp"].dt.to_period("M"),  # a string per row would not fit
+            "month": rows["timestamp"].dt.to_period("M"),
             "segment_id": rows["segment_id"],
             "no_estimate": ~valid,
             "zero": rows["speed"] == 0,
@@ -379,13 +368,12 @@ def write_tables(tables, out):
 
 
 def mock_tables(rows=6, cols=6, days=60, crashes=200, seed=0, extra_eras=()):
-    """Contract tables for the smoke run and the tests; not evidence about Chicago. Each
-    era of `extra_eras` is an independent earlier block on the same roads."""
+    """Tables with the study's schema for the smoke run and the tests."""
     ids = np.arange(rows * cols, dtype="int64") + 1
     node = ids.reshape(rows, cols)
     links = [(node[r, c], node[r, c + 1]) for r in range(rows) for c in range(cols - 1)]
     links += [(node[r, c], node[r + 1, c]) for r in range(rows - 1) for c in range(cols)]
-    edges = pd.DataFrame(links, columns=["src", "dst"]).astype("int64")  # eastward and southward
+    edges = pd.DataFrame(links, columns=["src", "dst"]).astype("int64")
     neighbours = {int(i): [] for i in range(ids.size)}
     for src, dst in edges.to_numpy() - 1:
         neighbours[int(src)].append(int(dst))
