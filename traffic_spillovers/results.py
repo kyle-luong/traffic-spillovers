@@ -186,12 +186,12 @@ def coverage_funnel(audit, data, segment_ids, edge_index, events):
     in_grid = int(
         (on_grid & (origins - history + 1 >= 0) & (origins + horizon < len(data.times))).sum()
     )
-    complete = with_neighbours = 0
+    whole = with_neighbours = 0
     for origin, road in zip(events["origin"], events["road"], strict=True):
         origin, road = int(origin), int(road)
         if not observed[origin - history + 1 : origin + 1 + horizon, road].all():
             continue
-        complete += 1
+        whole += 1
         others = [n for n in reach[road].indices if n != road]
         with_neighbours += (
             bool(others) and observed[origin + 1 : origin + 1 + horizon, others].any()
@@ -203,7 +203,7 @@ def coverage_funnel(audit, data, segment_ids, edge_index, events):
         ("matched to a monitored segment", len(matched)),
         ("on a segment with speed data, window fits", in_grid),
         ("crash-free history and a control (analysis sample)", len(events)),
-        ("of those, every pre and post bin observed", complete),
+        ("of those, every pre and post bin observed", whole),
         ("and a connected road observed too", int(with_neighbours)),
     ]
     first = stages[0][1] or 1
@@ -344,7 +344,7 @@ def topology_summary(table):
                     "runs_worse_than_real": int((gap > 0).sum()),
                 }
             )
-    return pd.DataFrame(rows).round(4)
+    return pd.DataFrame(rows)
 
 
 def topology_figure(table, path):
@@ -390,8 +390,10 @@ def calibration_table(root, arms):
     model from crash-free ones only, so this compares estimators, not graphs."""
     cells = pd.concat([pd.read_parquet(root / arm / "cells.parquet") for arm in arms])
     cells["model"] += "/" + cells["graph"]
-    truth = cells.drop_duplicates(causal.CELL).drop(columns=["model", "estimator"])
-    return causal.recovery_table(cells, truth.drop(columns="estimated_effect"))
+    truth = cells.drop_duplicates(causal.CELL).drop(
+        columns=["model", "estimator", "estimated_effect"]
+    )
+    return causal.recovery_table(cells, truth)
 
 
 def calibration_figure(table, path):
@@ -456,8 +458,8 @@ def event_study_figure(trajectory, cohort, placebo, path):
         axis.plot(line["minutes"], line["effect"], color=COLOURS[0], label="all events")
         axis.fill_between(
             line["minutes"],
-            line["low"].astype(float),
-            line["high"].astype(float),
+            line["low"],
+            line["high"],
             color=COLOURS[0],
             alpha=0.15,
             linewidth=0,
@@ -505,7 +507,7 @@ def robustness_table(root, arms):
             effect = pd.read_csv(root / arm / f"{name}.csv").set_index("hop")["effect"]
             wide = wide.join(effect.rename(name), on="hop")
         placebo = pd.read_csv(root / arm / "pre_trends.csv").groupby("hop")["effect"].mean()
-        wide = wide.join(placebo.rename("placebo").round(3), on="hop")
+        wide = wide.join(placebo.rename("placebo"), on="hop")
         wide.insert(0, "arm", arm)
         rows.append(wide)
     return pd.concat(rows, ignore_index=True)
@@ -546,15 +548,13 @@ def collect(root, out, stages):
     events = [stage for stage in have if stages[stage][0] == "event"]
 
     names, total = finished(fitted)
-    for name in ("forecast.csv", "recovery.csv", "synthetic_audit.csv"):
+    for name in ("forecast.csv", "synthetic_audit.csv"):
         note(name, names, total)
     if names:
         forecast = stacked(root, names, "results.csv")
         forecast.to_csv(building / "forecast.csv", index=False)
         error = forecast[["arm", "mae"]].rename(columns={"mae": "forecast_mae"})
-        recovery = stacked(root, names, "effect_recovery.csv").merge(error, on="arm")
-        recovery.to_csv(building / "recovery.csv", index=False)
-        metrics = arm_metrics(recovery)
+        metrics = arm_metrics(stacked(root, names, "effect_recovery.csv").merge(error, on="arm"))
         # every arm of one seed draws the same events and controls
         injected = stacked(root, names, "synthetic_audit.csv")
         injected = injected.drop_duplicates(["scenario", "seed", "estimator"])
@@ -572,7 +572,7 @@ def collect(root, out, stages):
         table = table.merge(trained.drop_duplicates())
         pair = ["equal_updates", "model", "graph_ablation", "seed", "scenario"]
         table = paired(table, table["training"] == "recent", pair, "recent", every)
-        spent = ["val_mae", "train_windows", "epochs", "best_epoch", "updates", "examples"]
+        spent = ["val_mae", "train_windows", "epochs", "best_epoch", "updates", "best_updates"]
         cost = forecast[["arm", *spent, "fit_seconds"]]
         table.merge(cost, on="arm").to_csv(building / "expansion.csv", index=False)
 

@@ -108,8 +108,7 @@ SCENARIOS = {
     "B3-congested": {"placement": "congested"},
 }
 EXPANDED = {"extra_eras": HISTORY}
-#: What the historical comparisons train: the GRU (the GRU-GCN on the empty graph) and
-#: the GCN on the road graph.
+#: the two models the historical comparisons train: the GRU and the GCN
 EXPANSION_PAIR = (("stgcn", "none"), ("gcn", "real"))
 
 
@@ -247,24 +246,21 @@ def set_seed(seed):
     torch.manual_seed(seed)
 
 
-def write(out, frames):
-    """Each frame to `out` by its suffix, and the rows the completion check will expect."""
+def write_summary(root, out, cfg, frames, sets):
+    """Each frame to `out` by its suffix, then the summary: settings, identity, the rows
+    each file holds, which the completion check compares, and the windows used."""
     for name, frame in frames.items():
         if name.endswith(".parquet"):
             frame.to_parquet(out / name, index=False)
         else:
             frame.to_csv(out / name, index=False)
-    return {name: len(frame) for name, frame in frames.items()}
-
-
-def write_summary(root, out, cfg, rows, extra):
     record = {
         "settings": cfg,
         "capacity": CAPACITY,
         "code": code_version(),
         "data": data_version(root),
-        "rows": rows,
-        **extra,
+        "rows": {name: len(frame) for name, frame in frames.items()},
+        "windows": {name: len(data) for name, data in sets.items()},
     }
     (out / "summary.json").write_text(json.dumps(record, indent=2, default=str) + "\n")
 
@@ -396,18 +392,19 @@ def prepare(cfg, root, out, data_dir):
     }
     print(written["coverage_funnel.csv"].to_string(index=False))
     print(written["graph_audit.csv"].to_string(index=False))
-    windows = {name: len(data) for name, data in sets.items()}
-    write_summary(root, out, cfg, write(out, written), {"windows": windows})
+    write_summary(root, out, cfg, written, sets)
 
 
-def synthetic_recovery(cfg, train, test, model, edge_index, edges, device):
+def synthetic_recovery(cfg, sets, model, edge_index, edges, device):
     """The fitted model's per-cell estimate of B0 to B3 injected into the held-out recent
     windows, and what each scenario realised. `corrected` subtracts the residual on random
     eligible controls and `corrected-matched` on the controls nearest in pre-event level
     and trend; `raw` does not correct; `exposure-head` contrasts two heads."""
+    train, test = sets["train"], sets["test"]
     stats = pre_event_stats(test.values.numpy(), test.history)
     scales = matching_scales(stats, int(train.origins[-1]) + 1)
-    trained_cells = fitted_cells(train)
+    # A control is never a cell the model was fitted on or had its epoch chosen on.
+    trained_cells = fitted_cells(train) | fitted_cells(sets["val"])
     cells, truths, audit = [], [], []
     placed = None
     for scenario, change in SCENARIOS.items():
@@ -456,15 +453,13 @@ def synthetic_recovery(cfg, train, test, model, edge_index, edges, device):
                 "event_roads": len(truth[["event_id", "road"]].drop_duplicates()),
                 "event_roads_with_controls": len(rule.drop_duplicates(["event_id", "road"])),
                 "controls": len(rule),
-                "level_gap_mph": round(float(rule["level_gap"].abs().mean()), 3),
-                "trend_gap_mph": round(float(rule["trend_gap"].abs().mean()), 3),
-                "event_pre_level_mph": round(float(np.nanmean(stats[0][at])), 3),
-                "requested_mph": round(float(truth["requested_effect"].mean()), 3),
-                "realised_mph": round(float(truth["true_effect"].mean()), 3),
-                "floored_share": round(
-                    float((truth.true_effect > truth.requested_effect + 1e-3).mean()), 4
-                ),
-                "nonzero_share": round(float((truth["true_effect"] != 0).mean()), 4),
+                "level_gap_mph": float(rule["level_gap"].abs().mean()),
+                "trend_gap_mph": float(rule["trend_gap"].abs().mean()),
+                "event_pre_level_mph": float(np.nanmean(stats[0][at])),
+                "requested_mph": float(truth["requested_effect"].mean()),
+                "realised_mph": float(truth["true_effect"].mean()),
+                "floored_share": float((truth.true_effect > truth.requested_effect + 1e-3).mean()),
+                "nonzero_share": float((truth["true_effect"] != 0).mean()),
             }
             for estimator, rule in pairs.items()
         ]
@@ -530,7 +525,7 @@ def forecast(cfg, root, out, device):
         "mae": scores["mae"],
         "rmse": scores["rmse"],
         **{f"mae_{k}min": v for k, v in scores["mae_by_minutes"].items()},
-        "val_mae": evaluate(model, source["val"], edges, device)["mae"],
+        "val_mae": evaluate(model, sets["val"], edges, device)["mae"],  # crash-free cells
         "train_windows": len(fitting["train"]),
         **spent,
     }
@@ -542,28 +537,19 @@ def forecast(cfg, root, out, device):
         events, controls = event_datasets(
             train, tables["crashes"], segment_ids, cfg["controls"], cfg["seed"], stats
         )
-        keys = ["origin", "road", "crash_record_id", "segment_id"]
-        arms = [
-            effects(model, views(train, frame), edges, device).merge(
-                frame[keys].drop_duplicates(subset=["origin", "road"]),
-                on=["origin", "road"],
-                validate="m:1",
-            )
-            for frame in (events, controls)
-        ]
-        written["effect_estimate.csv"] = causal.placebo_corrected(*arms)
+        arms = [effects(model, views(train, frame), edges, device) for frame in (events, controls)]
+        written["effect_estimate.csv"] = causal.placebo_corrected(*arms, events, controls)
         print(written["effect_estimate.csv"].to_string(index=False))
 
     started = time.time()
-    cells, truth, audit = synthetic_recovery(cfg, train, test, model, edge_index, edges, device)
+    cells, truth, audit = synthetic_recovery(cfg, sets, model, edge_index, edges, device)
     print(f"scored {len(cells):,} cells in {time.time() - started:.0f} s")
     written |= {
         "cells.parquet": cells,
         "effect_recovery.csv": causal.recovery_table(cells, truth),
         "synthetic_audit.csv": audit,
     }
-    windows = {name: len(data) for name, data in sets.items()}
-    write_summary(root, out, cfg, write(out, written), {"windows": windows})
+    write_summary(root, out, cfg, written, sets)
 
 
 def era_study(cfg, data, buses, crashes, segment_ids, edge_index):
@@ -672,13 +658,11 @@ def event(cfg, root, out):
             p90_days=lambda days: days.quantile(0.9),
             share_over_90_days=lambda days: (days > 90).mean(),
         )
-        .round(3)
         .reset_index(),
     }
     print(written["effect_by_hop.csv"].to_string(index=False))
     print(by_era.to_string(index=False))
-    windows = {name: len(data) for name, data in sets.items()}
-    write_summary(root, out, cfg, write(out, written), {"windows": windows})
+    write_summary(root, out, cfg, written, sets)
 
 
 def run(stage, task, root, data_dir, device, **override):

@@ -272,9 +272,10 @@ def neighbourhood(edge_index, num_roads, hops):
 
 
 def hop_rings(edge_index, num_roads, hops):
-    """`rings[k][road]`: roads within `k` hops, inclusive."""
+    """`rings[k][road]`: roads exactly `k` undirected hops away."""
     reach = [neighbourhood(edge_index, num_roads, k) for k in range(hops + 1)]
-    return [[matrix[road].indices for road in range(num_roads)] for matrix in reach]
+    rings = [reach[0], *(outer > inner for inner, outer in zip(reach, reach[1:], strict=False))]
+    return [[np.sort(ring[road].indices) for road in range(num_roads)] for ring in rings]
 
 
 def proximity_edges(points, k):

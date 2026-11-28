@@ -16,9 +16,8 @@ CPU="--partition=standard --cpus-per-task=4 --time=04:00:00"               # def
 PREPARE="--partition=standard --cpus-per-task=4 --mem=32G --time=48:00:00"   # mostly day-sized downloads
 GPU="--partition=interactive --gres=gpu:rtx_3090:1 --cpus-per-task=4 --mem=32G --time=12:00:00"
 REPORT="--partition=standard --cpus-per-task=1 --time=00:30:00"
-GPU_CONCURRENCY=2
-# At full size: the event study, the largest recent-only arm and the largest expanded arm.
-PREFLIGHT="prepare event forecast expansion report"
+# The costliest arm of each is listed first, so the preflight measures it at full size.
+PREFLIGHT="prepare forecast expansion event report"
 
 command -v uv > /dev/null || module load uv/0.13.5
 [[ -z $(git status --porcelain) ]] || { echo "commit first: a run is one clean revision" >&2; exit 1; }
@@ -36,33 +35,35 @@ fi
 # The snapshot's own environment from its lockfile; a no-op once complete, so an
 # interrupted first sync is finished here and jobs never touch uv.
 uv sync --locked --project "$OUT_DIR/src"
-# Per stage: shape, arms, and the tasks the study's own completion check does not accept.
-matrix=$("$OUT_DIR/src/.venv/bin/python" "$OUT_DIR/src/run.py" pending --out "$OUT_DIR")
 
-submit() {  # stage dependency -> job id; nothing when no task of it is wanted
-    local shape arms pending resources=$CPU device=cpu array=""
-    read -r shape arms pending <<<"$(awk -v s="$1" '$1 == s {print $2, $3, $4}' <<<"$matrix")"
+# One line per stage in study order, report last: its shape and the tasks the study's
+# own completion check does not accept. Every stage runs as an array of those tasks.
+# Everything waits for preparation to succeed. Each GPU stage also waits for the one
+# before it to end, however it ended, and runs two tasks at a time, so the study never
+# holds more than two GPUs. The report waits for everything else to end.
+prepare="" gpu="" every=""
+while read -r stage shape tasks; do
     if [[ $mode == --preflight ]]; then
-        [[ " $PREFLIGHT " == *" $1 "* && ,$pending, == *,0,* ]] || return 0
-        pending=0
+        [[ " $PREFLIGHT " == *" $stage "* && ,$tasks, == *,0,* ]] && tasks=0 || tasks=-
     fi
-    [[ $pending != - ]] || return 0
-    [[ $shape != gpu ]] || { resources=$GPU; device=cuda; }
-    [[ $1 != prepare ]] || resources=$PREPARE
-    [[ $1 != report ]] || resources=$REPORT
-    (( arms == 1 )) || array="--array=$pending$([[ $shape == gpu ]] && echo "%$GPU_CONCURRENCY")"
+    [[ $tasks != - ]] || continue
+    case $stage in
+        prepare) resources=$PREPARE after="" ;;
+        report) resources=$REPORT after=${every:+afterany$every} ;;
+        *) resources=$CPU after=${prepare:+afterok:$prepare} ;;
+    esac
+    device=cpu
+    if [[ $shape == gpu ]]; then
+        resources=$GPU device=cuda tasks+=%2
+        [[ -z $gpu ]] || after+=${after:+,}afterany:$gpu
+    fi
     # shellcheck disable=SC2086
-    sbatch --parsable --account=$ACCOUNT $resources $array ${2:+--dependency=$2 --kill-on-invalid-dep=yes} \
-        --job-name="spill-$1" --output="$OUT_DIR/logs/$1-%j.log" \
-        "$OUT_DIR/src/hpc/job.sh" "$1" "$OUT_DIR" "$DATA_DIR" "$device" | cut -d';' -f1
-}
-
-prepare=$(submit prepare "")
-echo "spill-prepare ${prepare:-already done}"
-every=""
-for stage in $(awk '$1 != "prepare" && $1 != "report" {print $1}' <<<"$matrix"); do
-    job=$(submit "$stage" "${prepare:+afterok:$prepare}")
-    [[ -z $job ]] || { every+=:$job; echo "spill-$stage $job"; }
-done
-echo "spill-report $(submit report "${every:+afterany$every}")"
+    job=$(sbatch --parsable --account=$ACCOUNT $resources --array="$tasks" \
+        ${after:+--dependency=$after --kill-on-invalid-dep=yes} \
+        --job-name="spill-$stage" --output="$OUT_DIR/logs/$stage-%A_%a.log" \
+        "$OUT_DIR/src/hpc/job.sh" "$stage" "$OUT_DIR" "$DATA_DIR" "$device" | cut -d';' -f1)
+    echo "spill-$stage $job"
+    case $stage in prepare) prepare=$job ;; report) ;; *) every+=:$job ;; esac
+    [[ $shape != gpu ]] || gpu=$job
+done <<<"$("$OUT_DIR/src/.venv/bin/python" "$OUT_DIR/src/run.py" pending --out "$OUT_DIR")"
 echo "queued $revision${mode:+ ($mode)} -> $OUT_DIR"

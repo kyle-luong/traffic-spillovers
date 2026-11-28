@@ -9,8 +9,6 @@ from traffic_spillovers.data import BIN_MINUTES
 from traffic_spillovers.events import control_finder, nearest_pre_event
 from traffic_spillovers.graph import hop_rings
 
-FLOOR = 0.0
-
 
 def effect_profile(shape, horizon, duration):
     step = np.arange(horizon, dtype="float64")
@@ -60,15 +58,13 @@ def inject(reference, edge_index, cfg):
         event_id = f"SYN{len(chosen):05d}"
         for hop in range(cfg["hops"] + 1):
             ring = rings[hop][road]
-            if hop:
-                ring = np.setdiff1d(ring, rings[hop - 1][road])
             for step, want in enumerate(size * cfg["hop_decay"] ** hop * profile):
                 bin_ = origin + 1 + step
                 seen = ring[observed[bin_, ring] & clean[bin_, ring]]
                 if not len(seen):
                     continue
                 before = untreated[bin_, seen]
-                after = np.maximum(before - want, FLOOR)
+                after = np.maximum(before - want, 0.0)
                 values[bin_, seen] = after
                 rows += [
                     {
@@ -77,8 +73,6 @@ def inject(reference, edge_index, cfg):
                         "road": int(r),
                         "hop": hop,
                         "minutes": (step + 1) * BIN_MINUTES,
-                        "untreated": float(u),
-                        "treated": float(v),
                         "true_effect": float(v - u),
                         "requested_effect": -float(want),
                     }

@@ -43,7 +43,7 @@ def arm_table(
     history, horizon = reference.history, reference.horizon
     steps = np.arange(1, horizon + 1) if steps is None else steps
     rings = hop_rings(edge_index, reference.num_roads, hops)
-    levels, trends = stats
+    levels = stats[0]
     near_reports = None
     if reported is not None:
         near_reports = reported.astype(np.int32) @ neighbourhood(edge_index, reference.num_roads, 1)
@@ -56,10 +56,7 @@ def arm_table(
         pre = slice(origin - history + 1, origin + 1)
         post = slice(origin + 1, origin + 1 + horizon)
         for hop in range(hops + 1):
-            ring = rings[hop][road]
-            if hop:
-                ring = np.setdiff1d(ring, rings[hop - 1][road])
-            for other in ring:
+            for other in rings[hop][road]:
                 other = int(other)
                 if not clean[pre, other].all() or (
                     require_clean_post and not clean[post, other].all()
@@ -81,9 +78,7 @@ def arm_table(
     at = (table["origin"].to_numpy(np.int64), table["road"].to_numpy(np.int64))
     table["minutes"] = step * BIN_MINUTES
     table["observed"] = values[at[0] + step, at[1]].astype("float64")
-    table["baseline"] = levels[at]
-    table["trend"] = trends[at]
-    table["delta"] = table["observed"] - table["baseline"]
+    table["delta"] = table["observed"] - levels[at]
     seen = np.isfinite(table["observed"])
     support = pd.DataFrame({"observed": seen, "zero_speed": table["observed"] == 0})
     if buses is not None:
@@ -108,10 +103,13 @@ def event_study(
     reported=None,
     steps=None,
     buses=None,
+    placebo=False,
 ):
-    """DiD cells (controls averaged within the cell), availability by arm, drops per hop."""
+    """DiD cells (controls averaged within the cell), availability by arm, drops per hop.
+    In a `placebo` the post bins precede the crash, so a crash arm road must be clean there
+    too, like a control."""
     crash_arm, crash_seen = arm_table(
-        reference, events, edge_index, hops, stats, reported, steps=steps, buses=buses
+        reference, events, edge_index, hops, stats, reported, placebo, steps, buses
     )
     control_arm, control_seen = arm_table(
         reference,
@@ -124,9 +122,7 @@ def event_study(
         buses=buses,
     )
     keys = ["event_id", "road", "hop", "minutes"]
-    pooled = control_arm.groupby(keys, as_index=False).agg(
-        control_delta=("delta", "mean"), n_controls=("delta", "size")
-    )
+    pooled = control_arm.groupby(keys, as_index=False).agg(control_delta=("delta", "mean"))
     merged = crash_arm.merge(pooled, on=keys, how="left", indicator=True)
     dropped = merged.loc[merged["_merge"] == "left_only"].groupby("hop").size().to_dict()
     merged = merged.loc[merged["_merge"] == "both"].drop(columns="_merge")
@@ -145,14 +141,14 @@ def summarise(did, by=("hop", "minutes")):
     rows = []
     for key, group in per_event.groupby(by):
         mean = float(group["did"].mean())
-        half = 1.96 * float(group["did"].sem()) if len(group) > 1 else float("nan")
+        half = 1.96 * float(group["did"].sem())
         rows.append(
             {
                 **dict(zip(by, key, strict=True)),
                 "events": int(len(group)),
-                "effect": round(mean, 3),
-                "low": round(mean - half, 3) if np.isfinite(half) else None,
-                "high": round(mean + half, 3) if np.isfinite(half) else None,
+                "effect": mean,
+                "low": mean - half,
+                "high": mean + half,
             }
         )
     cells = did.groupby(by, as_index=False).agg(roads=("road", "nunique"), n=("did", "size"))
@@ -187,8 +183,8 @@ def interval_sensitivity(did, events, draws, seed):
                         **dict(zip(by, key, strict=True)),
                         "block": name,
                         "blocks": len(total),
-                        "low": round(float(low), 3),
-                        "high": round(float(high), 3),
+                        "low": float(low),
+                        "high": float(high),
                     }
                 )
             frames.append(pd.DataFrame(rows).merge(nominal[[*by, "effect"]], on=by))
@@ -217,6 +213,7 @@ def pre_trends(reference, events, controls, edge_index, hops, leads):
         edge_index,
         hops,
         stats,
+        placebo=True,
     )[0]
 
 
@@ -243,10 +240,10 @@ def covariate_balance(balance):
         rows.append(
             {
                 "feature": name,
-                "crash_mean": round(float(a.mean()), 3),
-                "control_mean": round(float(b.mean()), 3),
-                "gap": round(float(a.mean() - b.mean()), 3),
-                "std_diff": round(float((a.mean() - b.mean()) / pooled), 3) if pooled else None,
+                "crash_mean": float(a.mean()),
+                "control_mean": float(b.mean()),
+                "gap": float(a.mean() - b.mean()),
+                "std_diff": float((a.mean() - b.mean()) / pooled) if pooled else None,
                 "n_crash": int(a.size),
                 "n_control": int(b.size),
             }
@@ -254,24 +251,29 @@ def covariate_balance(balance):
     return pd.DataFrame(rows)
 
 
-def placebo_corrected(event, control):
+def placebo_corrected(event, control, events, controls):
     """Per step: each crash's mean residual minus its own controls' mean residual, over
-    crashes observed in both arms; the interval is over those pairs."""
+    crashes observed in both arms; the interval is over those pairs. `event` and
+    `control` are residual cells by window, joined here to every crash a window belongs
+    to: two crashes on one road may share a control week."""
+    keys = ["origin", "road"]
+    event = event.merge(events[[*keys, "crash_record_id"]], on=keys)
+    control = control.merge(controls[[*keys, "crash_record_id"]], on=keys)
     rows = []
     for minutes in sorted(event.minutes.unique()):
         crash = event[event.minutes == minutes].groupby("crash_record_id")["effect"].mean()
         matched = control[control.minutes == minutes].groupby("crash_record_id")["effect"].mean()
         common = crash.index.intersection(matched.index)
         contrast = crash[common] - matched[common]
-        half = 1.96 * float(contrast.sem()) if len(contrast) > 1 else float("nan")
+        half = 1.96 * float(contrast.sem())
         rows.append(
             {
                 "minutes": int(minutes),
-                "crash": round(float(crash[common].mean()), 3),
-                "control": round(float(matched[common].mean()), 3),
-                "effect": round(float(contrast.mean()), 3),
-                "low": round(float(contrast.mean() - half), 3) if np.isfinite(half) else None,
-                "high": round(float(contrast.mean() + half), 3) if np.isfinite(half) else None,
+                "crash": float(crash[common].mean()),
+                "control": float(matched[common].mean()),
+                "effect": float(contrast.mean()),
+                "low": float(contrast.mean() - half),
+                "high": float(contrast.mean() + half),
                 "events": int(len(common)),
                 "n": int((event.minutes == minutes).sum()),
             }
@@ -293,9 +295,10 @@ def control_corrected(event, control, pairs):
 
 
 def cell_signature(cells):
-    """SHA-256 of the cells' identifying rows in sorted order: two tables give the same
-    one exactly when they hold the same cells, whatever their row order."""
-    rows = cells[[*CELL, "origin"]].sort_values([*CELL, "origin"])
+    """SHA-256 of the cells and their injected truth in sorted order: two tables give the
+    same one exactly when they hold the same cells with the same rings and realised
+    effects, whatever their row order."""
+    rows = cells[[*CELL, "origin", "hop", "true_effect"]].sort_values([*CELL, "origin"])
     return hashlib.sha256(rows.to_csv(index=False, header=False).encode()).hexdigest()
 
 
@@ -321,7 +324,7 @@ def recovery(cells, by):
     rows = []
     for key, frame in cells.groupby(by, observed=True):
         event = events.loc[key]
-        half = 1.96 * float(event["error"].sem()) if len(event) > 1 else float("nan")
+        half = 1.96 * float(event["error"].sem())
         bias = float(event["error"].mean())
         spread = float(frame["true_effect"].var())
         rows.append(
@@ -330,18 +333,16 @@ def recovery(cells, by):
                 "cells": len(frame),
                 "events": len(event),
                 "keys": cell_signature(frame),
-                "true_event": round(float(event["true_effect"].mean()), 3),
-                "estimated_event": round(float(event["estimated_effect"].mean()), 3),
-                "bias_event": round(bias, 3),
-                "bias_event_low": round(bias - half, 3) if np.isfinite(half) else None,
-                "bias_event_high": round(bias + half, 3) if np.isfinite(half) else None,
-                "mae_event": round(float(event["absolute"].mean()), 3),
-                "bias_cell": round(float(frame["error"].mean()), 3),
-                "mae_cell": round(float(frame["absolute"].mean()), 3),
-                "rmse_cell": round(float(np.sqrt(frame["square"].mean())), 3),
-                "slope": round(
-                    float(frame["true_effect"].cov(frame["estimated_effect"])) / spread, 3
-                )
+                "true_event": float(event["true_effect"].mean()),
+                "estimated_event": float(event["estimated_effect"].mean()),
+                "bias_event": bias,
+                "bias_event_low": bias - half,
+                "bias_event_high": bias + half,
+                "mae_event": float(event["absolute"].mean()),
+                "bias_cell": float(frame["error"].mean()),
+                "mae_cell": float(frame["absolute"].mean()),
+                "rmse_cell": float(np.sqrt(frame["square"].mean())),
+                "slope": float(frame["true_effect"].cov(frame["estimated_effect"])) / spread
                 if spread > 0
                 else None,
             }

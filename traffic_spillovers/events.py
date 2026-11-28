@@ -172,14 +172,20 @@ def matching_scales(stats, until=None):
 
 
 def nearest_pre_event(candidates, origin, road, stats, spread, controls):
-    """The `controls` candidate origins nearest this road's pre-event level and trend."""
+    """The `controls` candidate origins nearest this road's pre-event level and trend.
+    Every candidate is compared on the statistics the event has (level alone when its
+    trend is unobserved), and one missing any of them is not a match: a missing term
+    must not count as a perfect one."""
     terms = [
         np.abs(stat[candidates, road] - stat[origin, road]) / scale
         for stat, scale in zip(stats, spread, strict=True)
+        if np.isfinite(stat[origin, road])
     ]
-    gap = np.nansum(terms, axis=0)  # level alone when a trend is unobserved
-    gap[np.all(np.isnan(terms), axis=0)] = np.inf
-    return candidates[np.argsort(gap, kind="stable")[:controls]]
+    if not terms:  # possible when matching reads an earlier span than eligibility did
+        return candidates[:0]
+    gap = np.sum(terms, axis=0)
+    matched = np.isfinite(gap)
+    return candidates[matched][np.argsort(gap[matched], kind="stable")[:controls]]
 
 
 def control_finder(reference, fitted=None):
@@ -263,8 +269,8 @@ class Windows(Dataset):
         lag = slice(t - self.history + 1, t + 1)
         lags = self.values[lag]
         future = self.values[t + 1 : t + 1 + self.horizon]
-        # A contaminated input is masked like a missing one; masking only `y` let a
-        # clean target read a crashed neighbour through the graph models alone.
+        # A contaminated input is masked like a missing one, or a clean target would read
+        # a crashed neighbour through the graph.
         x_mask = torch.isfinite(lags) & self.clean[lag]
         y_seen = torch.isfinite(future)
         clock = self.clock[lag].unsqueeze(1)
@@ -383,17 +389,18 @@ def event_datasets(
             candidates = candidates[np.abs(candidates - origin) <= max_gap]
         if not len(candidates):
             continue
-        shared = {
-            "crash_record_id": record,
-            "segment_id": int(segment_ids[road]),
-            "road": int(road),
-        }
-        events.append({**shared, "crash_time": times[int(crash_bin)], "origin": origin})
         if match_pre_event:
             chosen = nearest_pre_event(candidates, origin, road, stats, spread, controls)
         else:
             chosen = rng.choice(candidates, size=min(controls, len(candidates)), replace=False)
-        pairs += [{**shared, "origin": int(t)} for t in np.atleast_1d(chosen)]
+        if not len(chosen):  # unmatched, not given a worse match
+            continue
+        shared = {
+            "crash_record_id": record,
+            "road": int(road),
+        }
+        events.append({**shared, "crash_time": times[int(crash_bin)], "origin": origin})
+        pairs += [{**shared, "origin": int(t)} for t in chosen]
     if not events:
         raise ValueError("no crash has a crash-free history and an eligible control")
     return pd.DataFrame(events), pd.DataFrame(pairs)

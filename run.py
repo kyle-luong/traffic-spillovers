@@ -2,7 +2,7 @@
 
 python run.py STAGE [--task N] [--out DIR] [--data-dir DIR] [--device cpu|cuda]
 python run.py smoke --out DIR    # every stage's first arm on mock tables
-python run.py pending --out DIR  # stage, Slurm shape, arms, tasks not complete there
+python run.py pending --out DIR  # stage, Slurm shape, tasks not complete there
 """
 
 import argparse
@@ -23,8 +23,8 @@ def main():
     args = parser.parse_args()
     if args.stage == "pending":
         for stage, tasks in experiments.pending(args.out).items():
-            _, shape, arms = experiments.STAGES[stage]
-            print(f"{stage}\t{shape}\t{len(arms)}\t{','.join(map(str, tasks)) or '-'}")
+            shape = experiments.STAGES[stage][1]
+            print(f"{stage}\t{shape}\t{','.join(map(str, tasks)) or '-'}")
     elif args.stage == "smoke":
         experiments.smoke(args.out, args.device)
     else:

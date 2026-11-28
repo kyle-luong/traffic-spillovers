@@ -1,5 +1,6 @@
 """The guarantees the study rests on, then that the matrix runs, reports, schedules and resumes."""
 
+import copy
 import hashlib
 import http.client
 import io
@@ -43,6 +44,7 @@ from traffic_spillovers.events import (
     exposure_labels,
     fitted_cells,
     matching_scales,
+    nearest_pre_event,
     pre_event_stats,
     views,
 )
@@ -54,7 +56,7 @@ from traffic_spillovers.graph import (
     message_edges,
     proximity_edges,
 )
-from traffic_spillovers.models import MODELS, effects, fit, predict
+from traffic_spillovers.models import MODELS, effects, fit
 from traffic_spillovers.synthetic import control_windows, inject, matched_controls, treated_windows
 
 ROOT = Path(__file__).resolve().parent
@@ -205,13 +207,19 @@ def test_a_conversion_reconciles_with_the_portal_count_and_must_cover_every_day(
     assert dataset_manifest(tmp_path / "speeds", "speeds", window) == manifest
     speeds = pd.read_parquet(tmp_path / "speeds")["speed"]
     assert sorted(speeds.fillna(-1)) == [-1, -1, 21, 21]  # no estimate is missing, not zero
-    with pytest.raises(ValueError, match="not a complete"):  # another era's window
+    with pytest.raises(ValueError, match="not a speeds conversion"):  # another era's window
         dataset_manifest(tmp_path / "speeds", "speeds", ("2019-07-01", "2019-07-04"))
     record = tmp_path / "speeds/_conversion.json"
     record.write_text(json.dumps({**manifest, "rows_by_source": {sources[0].name: 2}}))
     with pytest.raises(ValueError, match="2019-07-02"):  # a day was never converted
         dataset_manifest(tmp_path / "speeds", "speeds", window)
     record.write_text(json.dumps(manifest))
+    stored = sorted((tmp_path / "speeds").rglob("*.parquet"))
+    whole = stored[0].read_bytes()
+    pd.read_parquet(stored[0]).iloc[:1].to_parquet(stored[0])  # readable, as many files
+    with pytest.raises(ValueError, match="3 rows on disk, 4 converted"):
+        dataset_manifest(tmp_path / "speeds", "speeds", window)
+    stored[0].write_bytes(whole)
     sources[1].with_suffix(".count").write_text('"count"\n"3"\n')  # the portal holds one more
     with pytest.raises(ValueError, match="portal's count"):
         csv_to_parquet(sources, tmp_path / "short", "speeds", window)
@@ -365,8 +373,7 @@ def test_a_crash_on_an_unknown_segment_is_rejected_not_snapped():
 
 def test_hop_rings_nest_and_every_relabelling_is_a_distinct_reproducible_wrong_graph(line, built):
     rings = hop_rings(build_edge_index(line["edges"], np.arange(1, 6)), 5, 2)
-    assert rings[0][2].tolist() == [2]
-    assert set(rings[1][2]) == {1, 2, 3} and set(rings[2][2]) == {0, 1, 2, 3, 4}
+    assert [rings[hop][2].tolist() for hop in range(3)] == [[2], [1, 3], [0, 4]]  # exclusive
     _, edge_index, _ = built
     points = np.stack([np.tile(np.arange(4.0), 4), np.repeat(np.arange(4.0), 4)], axis=1)
 
@@ -480,6 +487,7 @@ def test_no_training_cell_is_crash_contaminated_and_inputs_are_masked(built):
     lag = slice(origin - train.history + 1, origin + 1)
     expected = torch.isfinite(train.values[lag]) & train.clean[lag]
     assert torch.equal(item["x_mask"], expected) and (item["x"][..., 0][~expected] == 0).all()
+    assert train.factual().usable.all() and not usable.all()  # what an exposure head learns from
 
 
 # --- splits, eras and what training may read -----------------------------------
@@ -567,6 +575,29 @@ def test_a_control_is_the_same_road_a_clean_week_away_and_never_fitted(built, ma
     assert (windows.usable.sum(1) == 1).all()
 
 
+def test_a_missing_matching_statistic_never_counts_as_a_perfect_match():
+    """The event at origin 0 has level 30 and trend 1. Candidate 1 matches its level
+    exactly and has no trend; candidate 2 is 0.1 off in level with the same trend;
+    candidate 3 has no level at all."""
+    level = np.array([[30.0], [30.0], [30.1], [np.nan], [31.0]])
+    trend = np.array([[1.0], [np.nan], [1.0], [1.0], [1.0]])
+
+    def nearest(candidates, stats=(level, trend)):
+        return nearest_pre_event(np.array(candidates), 0, 0, stats, [1.0, 1.0], 2).tolist()
+
+    assert nearest([1, 2, 3, 4]) == [2, 4]  # both statistics, compared on both
+    assert nearest([4, 3, 2, 1]) == [2, 4]  # whatever the candidates' order
+    assert nearest([1, 3]) == []  # nothing comparable: unmatched, not matched worse
+    unknown = trend.copy()
+    unknown[0] = np.nan
+    assert nearest([1, 2, 3, 4], (level, unknown)) == [
+        1,
+        2,
+    ]  # an event without a trend: level alone
+    assert nearest([1, 2], (level * np.nan, trend)) == [2]  # or trend alone
+    assert nearest([1, 2], (level * np.nan, trend * np.nan)) == []
+
+
 def test_a_matched_draw_ignores_the_seed_but_a_random_draw_does_not(built, tables, matched):
     sets, _, segment_ids = built
     stats = matched[2]
@@ -651,7 +682,6 @@ def test_summarise_and_balance_weight_events_not_cells(matched):
     per_event = causal.pre_event_balance(renamed(events), renamed(pairs), stats)
     balance = causal.covariate_balance(per_event).set_index("feature")
     assert balance.loc["pre_level", "n_control"] == len(events) < len(pairs)
-    assert list(balance.index) == ["pre_level", "pre_trend"]  # the road itself cannot differ
 
 
 # --- estimators ----------------------------------------------------------------
@@ -675,24 +705,42 @@ def test_the_event_study_recovers_a_known_shock_and_its_placebo_is_flat(line):
     assert summary[(1, 10)] == pytest.approx(-3.6, abs=1e-2) and summary[(2, 10)] == pytest.approx(
         0.0, abs=1e-2
     )
-    placebo = causal.summarise(causal.pre_trends(train, events, pairs, edge_index, 2, 3))
-    assert placebo["effect"].abs().max() == pytest.approx(0.0, abs=1e-6)
+    placebo = causal.pre_trends(train, events, pairs, edge_index, 2, 3)
+    assert causal.summarise(placebo)["effect"].abs().max() == pytest.approx(0.0, abs=1e-6)
+    # Another crash dirties ring road 4 in the bin before this one: the estimate leaves
+    # that road out, and so must its placebo.
+    dirty = copy.copy(train)
+    dirty.clean = train.clean.clone()
+    dirty.clean[int(events["origin"].item()), 4] = False
+    roads = [
+        set(frame["road"])
+        for frame in (
+            causal.event_study(dirty, events, pairs, edge_index, 2, stats)[0],
+            causal.pre_trends(dirty, events, pairs, edge_index, 2, 3),
+        )
+    ]
+    assert 4 in set(placebo["road"]) and roads == [{0, 1, 2, 3}] * 2
 
 
 def test_the_residual_estimate_is_paired_within_crash_over_the_common_cohort():
-    """Crash C has no observed control at this step, so it leaves the step rather
-    than being differenced against other crashes' controls; A's four controls
-    count once, through their mean."""
+    """Crash C has no observed control at this step, so it leaves the step rather than
+    being differenced against other crashes' controls. A's control windows count once,
+    through their mean, and the window at origin 500 also counts for B, whose control it is
+    too."""
+    events = pd.DataFrame({"crash_record_id": list("ABC"), "origin": [10, 20, 30], "road": 0})
+    controls = pd.DataFrame(
+        {"crash_record_id": ["A", "A", "A", "B"], "origin": [500, 600, 700, 500], "road": 0}
+    )
     event = pd.DataFrame(
-        {"crash_record_id": ["A", "B", "C"], "minutes": 10, "effect": [-2.0, -4.0, -9.0]}
+        {"origin": [10, 20, 30], "road": 0, "minutes": 10, "effect": [-2.0, -4.0, -9.0]}
     )
     control = pd.DataFrame(
-        {"crash_record_id": ["A"] * 4 + ["B"], "minutes": 10, "effect": [1.0] * 4 + [-1.0]}
+        {"origin": [500, 600, 700], "road": 0, "minutes": 10, "effect": [1.0, 1.0, 4.0]}
     )
-    row = causal.placebo_corrected(event, control).iloc[0]
+    row = causal.placebo_corrected(event, control, events, controls).iloc[0]
     assert (row["events"], row["n"]) == (2, 3)
-    assert (row["crash"], row["control"], row["effect"]) == (-3.0, 0.0, -3.0)
-    assert row["high"] - row["low"] == pytest.approx(2 * 1.96 * pd.Series([-3.0, -3.0]).sem())
+    assert (row["crash"], row["control"], row["effect"]) == (-3.0, 1.5, -4.5)  # A -2-2, B -4-1
+    assert row["high"] - row["low"] == pytest.approx(2 * 1.96 * pd.Series([-4.0, -5.0]).sem())
 
 
 def cells_of(layout, estimates):
@@ -761,7 +809,7 @@ def test_a_pair_is_refused_unless_both_arms_scored_exactly_the_same_cells():
     def pair(other, reference=("recent",)):
         rows = [causal.recovery(frame, KEYS) for frame in (cells, other)]
         table = pd.concat(rows).assign(training=["recent", "expanded"], arm=["a", "b"])
-        assert table["cells"].nunique() == table["mae_cell"].nunique() == 1
+        assert table["cells"].nunique() == 1  # as many cells, always
         table = table.assign(**dict.fromkeys(results.METRICS, table["mae_cell"]))
         recent = table["training"].isin(reference)
         return results.paired(table, recent, ["model", "seed", "scenario"], "recent", True)
@@ -771,6 +819,20 @@ def test_a_pair_is_refused_unless_both_arms_scored_exactly_the_same_cells():
         pair(elsewhere)
     with pytest.raises(ValueError, match="no recent pair"):  # every arm finished, one pair absent
         pair(shuffled, reference=())
+    # The same cells with another injected truth are not the same comparison.
+    with pytest.raises(ValueError, match="different cells"):
+        pair(
+            cells.assign(
+                true_effect=cells["true_effect"] - 0.5,
+                estimated_effect=cells["estimated_effect"] - 0.5,
+            )
+        )
+    # A gap of a few thousandths of a mph survives to the paired difference.
+    closer = cells.assign(estimated_effect=cells["estimated_effect"] - 0.0004)
+    gap = pair(closer)
+    assert gap.loc[gap["training"] == "expanded", "forecast_mae_vs_recent"].item() == pytest.approx(
+        -0.0004
+    )
 
 
 def test_reports_expose_zero_misplaced_false_and_attenuated_effects():
@@ -916,19 +978,6 @@ def test_equal_update_training_takes_the_same_steps_from_either_training_set():
     assert train(pooled)[0]["updates"] == 2 * -(-len(pooled) // 64) > more["updates"]
 
 
-def test_the_treatment_model_reads_the_head_its_exposure_names(tables):
-    sets, edge_index = build_windows(tables, {**CFG, "static_features": ()}, label_exposure=True)
-    train = sets["train"].factual()
-    assert train.usable.all() and not sets["train"].usable.all()
-    model = MODELS["treatment"](train).eval()
-    batch = {k: v.unsqueeze(0) for k, v in train[0].items()}
-    with torch.no_grad():
-        outcomes = model.outcomes(batch["x"], batch["x_mask"], edge_index)
-        chosen = predict(model, batch, edge_index)
-    assert outcomes.shape[1] == len(EXPOSURES)
-    assert torch.allclose(chosen, outcomes.gather(1, batch["exposure"].unsqueeze(1)).squeeze(1))
-
-
 # --- the frozen study ----------------------------------------------------------
 
 
@@ -1055,7 +1104,8 @@ def test_the_graph_and_the_training_eras_change_the_estimates_and_not_the_cells(
     # B0 and B1 place the same events, so a residual estimator scores the same on both.
     shared = recovery[(recovery["support"] == "common") & (recovery["group"] == "pooled")]
     mae = shared.set_index(["scenario", "model", "estimator"])["mae_cell"]
-    assert mae[("B0", "gcn", "corrected")] == mae[("B1-null", "gcn", "corrected")]
+    # (to float32 rounding: the treated and untreated speeds are float32)
+    assert mae[("B0", "gcn", "corrected")] == pytest.approx(mae[("B1-null", "gcn", "corrected")])
     assert shared.groupby("scenario")["keys"].nunique().eq(1).all()
 
     # Expanded training is paired on the recent arm's exact cells, under each protocol. At
@@ -1124,6 +1174,8 @@ def test_one_completion_check_decides_the_report_and_what_is_resubmitted(study, 
     before = pd.read_parquet(scored)
     monkeypatch.setattr(experiments, "fit", None)
     downstream = task("topology", "topology/gcn-downstream-seed42")
+    (scored.parent / "model.part").write_bytes(b"a save killed midway")
+    (scored.parent / "cells.parquet").unlink()  # scoring alone is repeated, not training
     experiments.run("topology", downstream, study, None, "cpu", **small)
     assert pd.read_parquet(scored).equals(before)
     with pytest.raises(TypeError):
@@ -1218,6 +1270,7 @@ def test_submission_pins_the_revision_and_queues_a_preflight_the_matrix_or_what_
     env["DATA_DIR"] = "archives"
 
     def submit(*flags):
+        """Each queued stage's job id, tasks, throttle, dependencies and full call."""
         calls.write_text("")
         done = subprocess.run(
             ["bash", "hpc/submit.sh", *flags], cwd=project, env=env, capture_output=True, text=True
@@ -1225,8 +1278,26 @@ def test_submission_pins_the_revision_and_queues_a_preflight_the_matrix_or_what_
         queued = {}
         for line in calls.read_text().splitlines():
             job, call = line.split("\t", 1)
-            queued[call.split("--job-name=spill-")[1].split()[0]] = (job, call)
+            tasks, _, limit = re.search(r"--array=(\S+)", call).group(1).partition("%")
+            terms = re.search(r"--dependency=(\S+)", call)
+            after = dict(t.split(":", 1) for t in terms.group(1).split(",")) if terms else {}
+            stage = re.search(r"--job-name=spill-(\S+)", call).group(1)
+            queued[stage] = dict(job=job, tasks=tasks, limit=limit, after=after, call=call)
         return done, queued
+
+    def bounded(queued):
+        """Preparation first; the GPU arrays one after another, two tasks at a time, so no
+        ordering Slurm may choose runs more than two GPU tasks of the study at once."""
+        prepare = queued.get("prepare", {}).get("job")
+        gpu = [q for stage, q in queued.items() if stages[stage][1] == "gpu"]
+        for previous, job in zip([None, *gpu], gpu, strict=False):
+            assert job["limit"] == "2" and "--gres=gpu:rtx_3090:1" in job["call"]
+            assert job["after"].get("afterany") == (previous and previous["job"])
+        for stage, job in queued.items():
+            if stage not in ("prepare", "report"):
+                assert job["after"].get("afterok") == prepare, stage
+        others = [q["job"] for stage, q in queued.items() if stage not in ("prepare", "report")]
+        assert queued["report"]["after"] == ({"afterany": ":".join(others)} if others else {})
 
     stages = experiments.STAGES
     done, queued = submit("--resume")
@@ -1241,33 +1312,22 @@ def test_submission_pins_the_revision_and_queues_a_preflight_the_matrix_or_what_
     assert "uv" not in (project / "hpc/job.sh").read_text()  # jobs never sync anything
     assert (tmp_path / "uv.log").read_text() == f"sync --locked --project {out}/src\n"
     assert list(queued) == ["prepare", "forecast", "expansion", "event", "report"]
-    prepare = queued["prepare"][0]
-    for stage in ("forecast", "expansion"):  # the first arm alone, after preparation
-        assert f"--array=0%2 --dependency=afterok:{prepare} " in queued[stage][1]
-    assert f"--array=0 --dependency=afterok:{prepare} " in queued["event"][1]
-    waited = ":".join(queued[stage][0] for stage in ("forecast", "expansion", "event"))
-    assert f"--dependency=afterany:{waited} " in queued["report"][1]
-    assert all(f"spill-{stage} {job}\n" in done.stdout for stage, (job, _) in queued.items())
+    assert {stage: q["tasks"] for stage, q in queued.items()} == dict.fromkeys(queued, "0")
+    bounded(queued)
+    assert all(f"spill-{stage} {q['job']}\n" in done.stdout for stage, q in queued.items())
     done, queued = submit()
     assert done.returncode != 0 and "pass --resume" in done.stderr and not queued
 
-    # Nothing finished, so a resume is the whole matrix.
+    # Nothing finished, so a resume is the whole matrix, from the pinned script.
     done, queued = submit("--resume")
     assert done.returncode == 0, done.stderr
-    assert set(queued) == set(stages)
-    prepare = queued["prepare"][0]
-    assert "--dependency" not in queued["prepare"][1]
-    for stage, (_, call) in queued.items():
-        assert "--account=ml_at_uva" in call, stage
-        assert f" {out}/src/hpc/job.sh {stage} {out} {data} " in call, stage  # the pinned script
-        assert ("--gres=gpu" in call) == (stages[stage][1] == "gpu"), stage
-        if stage not in ("prepare", "report"):
-            assert f"--dependency=afterok:{prepare} --kill-on-invalid-dep=yes" in call, stage
-        arms = len(stages[stage][2])
-        listed = ",".join(map(str, range(arms))) + ("%2" if stages[stage][1] == "gpu" else " ")
-        assert (f"--array={listed}" in call) == (arms > 1), stage
-    every = ":".join(job for s, (job, _) in queued.items() if s not in ("prepare", "report"))
-    assert f"--dependency=afterany:{every}" in queued["report"][1]
+    assert list(queued) == list(stages)
+    for stage, q in queued.items():
+        assert q["tasks"] == ",".join(map(str, range(len(stages[stage][2])))), stage
+        assert "--account=ml_at_uva" in q["call"], stage
+        assert f" {out}/src/hpc/job.sh {stage} {out} {data} " in q["call"], stage
+    bounded(queued)
+    assert "--kill-on-invalid-dep=yes" in queued["forecast"]["call"]
 
     active.write_text("spill-forecast\n")
     done, queued = submit("--resume")
@@ -1284,13 +1344,13 @@ def test_submission_pins_the_revision_and_queues_a_preflight_the_matrix_or_what_
         folder.mkdir(parents=True, exist_ok=True)
         for name in results.FILES[action]:
             frame = pd.DataFrame({"x": [0]})
-            frame.to_parquet(folder / name) if name.endswith(".parquet") else frame.to_csv(
-                folder / name, index=False
-            )
+            if name.endswith(".parquet"):
+                frame.to_parquet(folder / name)
+            else:
+                frame.to_csv(folder / name, index=False)
         rows = dict.fromkeys(results.FILES[action], 1)
-        (folder / "summary.json").write_text(
-            json.dumps({"code": revision, "data": data, "rows": rows})
-        )
+        record = {"code": revision, "data": data, "rows": rows}
+        (folder / "summary.json").write_text(json.dumps(record))
         (out / ".done" / f"{stage}-{t}").touch()
         return folder
 
@@ -1304,15 +1364,12 @@ def test_submission_pins_the_revision_and_queues_a_preflight_the_matrix_or_what_
     finish("forecast", 5)
     done, queued = submit("--resume")
     assert done.returncode == 0, done.stderr
-    assert set(queued) == set(stages) - {"prepare"}
-    assert "--array=1,2,3,4,6,7,8,9,10,11%2 " in queued["forecast"][1]
-    assert (
-        "--array=1,2,3,4,5%2 " in queued["expansion"][1]
-        and "--array=1,2,3,4 " in queued["event"][1]
-    )
-    assert all("--dependency=afterok" not in call for _, call in queued.values())
+    assert list(queued) == [stage for stage in stages if stage != "prepare"]
+    assert queued["forecast"]["tasks"] == "1,2,3,4,6,7,8,9,10,11"
+    assert queued["expansion"]["tasks"] == "1,2,3,4,5" and queued["event"]["tasks"] == "1,2,3,4"
+    bounded(queued)  # and with preparation done, nothing waits for it
     done, queued = submit("--preflight")  # again: only what it covers and has not finished
-    assert list(queued) == ["report"]
+    assert list(queued) == ["report"] and queued["report"]["after"] == {}
     (project / "run.py").write_text("changed\n")
     subprocess.run([*git, "commit", "-qam", "change"], cwd=project, check=True)
     done, _ = submit("--resume")

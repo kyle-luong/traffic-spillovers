@@ -164,7 +164,8 @@ def fit(model, sets, edge_index, epochs, patience, device, steps=None):
     `steps`, an epoch is instead exactly that many minibatches drawn by cycling the
     shuffled windows, reshuffled every pass, and none is skipped: two training sets of
     any size then get the same number of optimiser updates."""
-    record = {"epochs": 0, "best_epoch": 0, "updates": 0, "examples": 0}
+    # `updates` were taken in all; the model returned is the one after `best_updates`.
+    record = {"epochs": 0, "best_epoch": 0, "updates": 0, "best_updates": 0, "examples": 0}
     if not isinstance(model, nn.Module):
         return model.fit(sets["train"]), record
     where = torch.device(device)
@@ -190,7 +191,7 @@ def fit(model, sets, edge_index, epochs, patience, device, steps=None):
         spent = f"{record['updates']:,} updates, {time.time() - started:.0f} s"
         print(f"  epoch {epoch:3d}  val MAE {val:6.3f} mph  {spent}", flush=True)
         if val < best - 1e-5:
-            best, record["best_epoch"] = val, epoch
+            best, record["best_epoch"], record["best_updates"] = val, epoch, record["updates"]
             state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         elif not steps and epoch - record["best_epoch"] >= patience:
             break
@@ -226,12 +227,11 @@ def evaluate(model, data, edge_index, device):
         "mae": float(absolute.sum() / total),
         "rmse": float((square.sum() / total).sqrt()),
         "mae_by_minutes": {
-            str((step + 1) * BIN_MINUTES): round(float(absolute[step] / count[step]), 3)
+            str((step + 1) * BIN_MINUTES): float(absolute[step] / count[step])
             if count[step]
             else None
             for step in range(data.horizon)
         },
-        "n_targets": int(total),
     }
 
 
@@ -257,7 +257,6 @@ def effects(model, data, edge_index, device):
                 batch["y_mask"],
                 {
                     "observed": batch["y"] * data.std + data.mean,
-                    "predicted": prediction * data.std + data.mean,
                     "effect": (batch["y"] - prediction) * data.std,
                 },
             )
@@ -273,7 +272,5 @@ def exposure_effects(model, data, edge_index, device):
         batch = {k: v.cpu() for k, v in batch.items()}
         factual = outcomes.gather(1, batch["exposure"].unsqueeze(1)).squeeze(1)
         contrast = (factual - outcomes[:, EXPOSURES.index("none")]) * data.std
-        frames.append(
-            _cells(batch, batch["y_mask"], {"exposure": batch["exposure"], "effect": contrast})
-        )
+        frames.append(_cells(batch, batch["y_mask"], {"effect": contrast}))
     return pd.concat(frames, ignore_index=True)

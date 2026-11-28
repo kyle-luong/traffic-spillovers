@@ -226,7 +226,6 @@ def csv_to_parquet(sources, destination, kind, window):
             "window": list(window),
             "rows_by_source": rows,
             "sha256_by_source": digests,
-            "parquet_files": len(list(staged.rglob("*.parquet"))),
         }
         (staged / "_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
         install(staged, destination)
@@ -234,23 +233,24 @@ def csv_to_parquet(sources, destination, kind, window):
 
 
 def dataset_manifest(path, kind, window):
-    """The manifest, checked for kind, window, file count and a conversion of every partition."""
+    """The manifest, checked for kind and window, a conversion of exactly the window's
+    partitions, and as many rows on disk, from the Parquet metadata, as were converted."""
     record = Path(path) / "_conversion.json"
     if not record.is_file():
         raise FileNotFoundError(f"{path}: no _conversion.json")
     manifest = json.loads(record.read_text())
-    files = len(list(Path(path).rglob("*.parquet")))
-    if (manifest.get("kind"), manifest.get("window"), manifest.get("parquet_files")) != (
-        kind,
-        list(window),
-        files,
-    ):
-        raise ValueError(f"{path}: not a complete {kind} conversion for {window}: {manifest}")
+    if (manifest.get("kind"), manifest.get("window")) != (kind, list(window)):
+        raise ValueError(f"{path}: not a {kind} conversion for {window}: {manifest}")
     # a partition may hold no rows, but only if the portal counted none
     wanted = {f"{stem}.csv" for stem, _ in partitions(kind, *window)[1]}
-    absent = sorted(wanted - set(manifest["rows_by_source"]))
-    if absent:
-        raise ValueError(f"{path}: no conversion of {absent[:5]}")
+    if set(manifest["rows_by_source"]) != wanted:
+        absent = sorted(wanted ^ set(manifest["rows_by_source"]))
+        raise ValueError(f"{path}: the conversion does not hold exactly {absent[:5]}")
+    stored = ds.dataset(path, format="parquet", partitioning="hive").count_rows()
+    if stored != sum(manifest["rows_by_source"].values()):
+        raise ValueError(
+            f"{path}: {stored} rows on disk, {sum(manifest['rows_by_source'].values())} converted"
+        )
     return manifest
 
 
