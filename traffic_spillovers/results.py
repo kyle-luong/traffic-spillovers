@@ -567,10 +567,12 @@ def collect(root, out, stages):
         if every:
             topology_figure(table, building / "fig_topology.png")
 
-    names, total = finished(HEADS)
-    every = note("calibration.csv", names, total)
-    note("fig_calibration.png", names, total, figure=True)
-    heads = [arm for arm in names if arm.startswith(("treatment/", "forecast/gcn-"))]
+    names, _ = finished(HEADS)
+    head = ("treatment/", "forecast/gcn-")
+    heads = [arm for arm in names if arm.startswith(head)]
+    total = sum(arm["name"].startswith(head) for stage in HEADS for arm in stages[stage][2])
+    every = note("calibration.csv", heads, total)
+    note("fig_calibration.png", heads, total, figure=True)
     if heads:
         table = calibration_table(root, heads)
         table.to_csv(building / "calibration.csv", index=False)

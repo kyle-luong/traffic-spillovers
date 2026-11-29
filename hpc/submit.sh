@@ -12,10 +12,10 @@ OUT_DIR=${OUT_DIR:-/scratch/$USER/traffic-spillovers/outputs}
 [[ $DATA_DIR == /* ]] || DATA_DIR=$PWD/$DATA_DIR
 [[ $OUT_DIR == /* ]] || OUT_DIR=$PWD/$OUT_DIR
 ACCOUNT=ml_at_uva
-CPU="--partition=standard --cpus-per-task=4 --time=04:00:00"               # default memory, 9 GB a core
-PREPARE="--partition=standard --cpus-per-task=4 --mem=32G --time=48:00:00"
+CPU="--partition=standard --cpus-per-task=4 --mem=32G --time=04:00:00"     # preflight event peaked at 20 GB
+PREPARE="--partition=standard --cpus-per-task=4 --mem=48G --time=48:00:00" # preflight peaked at 32 GB
 GPU="--partition=interactive --gres=gpu:rtx_3090:1 --cpus-per-task=4 --mem=32G --time=12:00:00"
-REPORT="--partition=standard --cpus-per-task=1 --time=00:30:00"
+REPORT="--partition=standard --cpus-per-task=1 --mem=16G --time=00:30:00"
 PREFLIGHT="prepare forecast expansion event report"
 
 command -v uv > /dev/null || module load uv/0.13.5

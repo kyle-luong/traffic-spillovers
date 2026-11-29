@@ -1180,6 +1180,10 @@ def test_one_completion_check_decides_the_report_and_what_is_resubmitted(study, 
         broken()
         assert first in pending("forecast")
         assert status()["forecast arms"] == "partial"
+        head = study / ".done/treatment-0"
+        head.rename(head.with_suffix(".off"))
+        assert status()["calibration.csv"] == "missing"
+        head.with_suffix(".off").rename(head)
         topology = pd.read_csv(study / "paper/topology.csv")
         assert "forecast/gcn-real-seed42" not in set(topology["arm"])
         for name, content in kept.items():
